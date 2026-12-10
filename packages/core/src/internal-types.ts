@@ -53,6 +53,8 @@ export interface BaseRoomConfig {
   rtcConfig?: RTCConfiguration
   rtcPolyfill?: typeof RTCPeerConnection
   turnConfig?: TurnServerConfig[]
+  /** Supply short-lived TURN credentials after direct ICE fails. */
+  loadTurnServers?: () => Promise<TurnServerConfig[]>
 }
 
 export type SessionSignal = {
