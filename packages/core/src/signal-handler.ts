@@ -482,7 +482,6 @@ export const createSignalHandler = (
 
   const relayAttempts = new WeakSet<PeerState>()
   const directRetry = new WeakMap<PeerHandle, () => void>()
-  const pendingRelayCandidates = createBoundedCache<string, Signal[]>(128)
   const canLoadRelay = Boolean(config.loadTurnServers && !hasTurnServer(config))
   let relayConfigRequest: Promise<BaseRoomConfig> | undefined
 
@@ -685,7 +684,9 @@ export const createSignalHandler = (
           if (isAllocCanceled()) {
             return null
           }
-          const peer = initPeerFn(true, relayConfig)
+          // A TURN retry may follow a failed relay subscription or a delayed
+          // credential request. Carry the candidate in the new offer itself.
+          const peer = initPeerFn(true, {...relayConfig, trickleIce: false})
           const offerId = relayOfferPrefix + genId(offerIdSize)
           try {
             firstOffer = {
@@ -1119,8 +1120,12 @@ export const createSignalHandler = (
       return
     }
 
-    const answerConfig =
-      canLoadRelay && isRelayOffer(offerId) ? await loadRelayConfig() : config
+    const answerConfig = isRelayOffer(offerId)
+      ? {
+          ...(canLoadRelay ? await loadRelayConfig() : config),
+          trickleIce: false
+        }
+      : config
     if (isLeaving()) {
       return
     }
@@ -1276,10 +1281,6 @@ export const createSignalHandler = (
     })
 
     await answerPeer.signal(plainOffer)
-    const pendingKey = peerId + ':' + offerId
-    const earlyCandidates = pendingRelayCandidates.get(pendingKey)
-    pendingRelayCandidates.delete(pendingKey)
-    earlyCandidates?.forEach(candidate => void answerPeer.signal(candidate))
   }
 
   const handleCandidate = async (
@@ -1292,12 +1293,7 @@ export const createSignalHandler = (
       return
     }
     const state = peerStates.get(peerId)
-    if (
-      !peer &&
-      !state?.offerPeer &&
-      !state?.answeringPeer &&
-      !isRelayOffer(offerId)
-    ) {
+    if (!peer && !state?.offerPeer && !state?.answeringPeer) {
       return
     }
 
@@ -1325,16 +1321,6 @@ export const createSignalHandler = (
 
     if (targetPeer && !targetPeer.isDead) {
       void targetPeer.signal(plainCandidate)
-    } else if (
-      isRelayOffer(offerId) &&
-      currentState?.connection.phase !== 'connected'
-    ) {
-      const key = peerId + ':' + offerId
-      const queued = pendingRelayCandidates.get(key) ?? []
-      if (queued.length < 32) {
-        queued.push(plainCandidate)
-        pendingRelayCandidates.set(key, queued)
-      }
     }
   }
 

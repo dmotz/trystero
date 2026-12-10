@@ -187,6 +187,7 @@ void test('a delayed TURN initiator creates a fresh offer after direct ICE times
   assert.equal(loadTurnServers.mock.callCount(), 1)
   assert.equal(init.mock.callCount(), 1)
   assert.deepEqual(init.mock.calls[0]?.arguments[1]?.turnConfig, testTurn)
+  assert.equal(init.mock.calls[0]?.arguments[1]?.trickleIce, false)
   const retry = f.messages.find(
     message => message.offer && message.offerId !== initialOffer.offerId
   )
@@ -214,7 +215,10 @@ for (const provisioned of [
 
     assert.equal(loadTurnServers.mock.callCount(), 0)
     assert.equal(init.mock.callCount(), 2)
-    assert.equal(init.mock.calls[1]?.arguments[1], config)
+    assert.deepEqual(init.mock.calls[1]?.arguments[1], {
+      ...config,
+      trickleIce: false
+    })
     assert.ok(
       f.messages.some(
         message => message.offerId === 'turn!retry' && message.answer
