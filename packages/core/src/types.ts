@@ -544,6 +544,8 @@ export type Room = {
   }
   ping: (id: string) => Promise<number>
   leave: () => Promise<void>
+  reannounce: () => void
+  getDiscoveredPeers: () => string[]
   getSelf: () => Promise<SelfInfo>
   getPeers: () => Record<string, PeerInfo>
   getUsers: () => Readonly<Record<string, UserInfo>>

@@ -425,6 +425,7 @@ export const createRelayManager = <TRelay extends object>(
   lease: (relay: TRelay, readyP: Promise<TRelay>) => Promise<TRelay>
   evict: (relay: TRelay) => void
   getSockets: () => Record<string, WebSocket>
+  forEachOpen: (visit: (relay: TRelay) => void) => void
 } => {
   const pooledByKey = new Map<string, TRelay>()
   const relayKeys = new WeakMap<TRelay, string>()
@@ -497,6 +498,13 @@ export const createRelayManager = <TRelay extends object>(
       return leasedP
     },
     evict: unpool,
+    forEachOpen: visit => {
+      for (const relay of pooledByKey.values()) {
+        if (getSocket(relay)?.readyState === 1) {
+          visit(relay)
+        }
+      }
+    },
     getSockets: () =>
       fromEntries(
         [...pooledByKey.entries()].flatMap(([key, relay]) => {
