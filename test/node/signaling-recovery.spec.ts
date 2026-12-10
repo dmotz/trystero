@@ -59,7 +59,10 @@ const settle = async () => {
   }
 }
 
-const fixture = (t: TestContext) => {
+const fixture = (
+  t: TestContext,
+  config: BaseRoomConfig = {appId: 'recovery-test'}
+) => {
   t.mock.timers.enable({apis: ['setTimeout', 'Date']})
   const messages: SentSignalMessage[] = []
   let leaving = false
@@ -84,7 +87,7 @@ const fixture = (t: TestContext) => {
   const ctx: FixtureContext = {
     appId: 'recovery-test',
     getRoomId: () => 'room',
-    config: {appId: 'recovery-test'},
+    config,
     peerStates: new Map(),
     getRootTopicPlaintext: () => 'root',
     rootTopicP: Promise.resolve('root'),
@@ -160,6 +163,65 @@ void test('offer retries stop after an answer or room leave', async t => {
   await settle()
   assert.equal(f.messages.length, 2)
 })
+
+const testTurn = [
+  {urls: 'turn:relay.invalid', username: 'fixture', credential: 'fixture'}
+]
+
+void test('a delayed TURN initiator creates a fresh offer after direct ICE times out', async t => {
+  const loadTurnServers = t.mock.fn(async () => testTurn)
+  const f = fixture(t, {appId: 'recovery-test', loadTurnServers})
+  const peerId = higherPeerId(selfId)
+  const originalInit = f.ctx.initPeer
+  const init = t.mock.fn(originalInit)
+  f.ctx.initPeer = init
+
+  await f.receive({peerId})
+  const initialOffer = f.messages.find(message => message.offer)
+  assert.ok(initialOffer?.offerId)
+  await f.receive({peerId, offerId: initialOffer.offerId, answer: 'answer'})
+  assert.equal(loadTurnServers.mock.callCount(), 0)
+
+  t.mock.timers.tick(7500)
+  await settle()
+  assert.equal(loadTurnServers.mock.callCount(), 1)
+  assert.equal(init.mock.callCount(), 1)
+  assert.deepEqual(init.mock.calls[0]?.arguments[1]?.turnConfig, testTurn)
+  const retry = f.messages.find(
+    message => message.offer && message.offerId !== initialOffer.offerId
+  )
+  assert.match(retry?.offerId ?? '', /^turn!/)
+})
+
+for (const provisioned of [
+  {turnConfig: testTurn},
+  {rtcConfig: {iceServers: testTurn}}
+]) {
+  void test(`a provisioned answerer retains ${Object.keys(provisioned)[0]} when receiving a TURN retry`, async t => {
+    const loadTurnServers = t.mock.fn(async () => {
+      throw new Error('preconfigured answerer must not call the supplier')
+    })
+    const config = {appId: 'recovery-test', ...provisioned, loadTurnServers}
+    const f = fixture(t, config)
+    const init = t.mock.fn(f.ctx.initPeer)
+    f.ctx.initPeer = init
+    const peerId = lowerPeerId(selfId)
+
+    await f.receive({peerId, offer: 'offer', offerId: 'direct'})
+    await settle()
+    await f.receive({peerId, offer: 'offer', offerId: 'turn!retry'})
+    await settle()
+
+    assert.equal(loadTurnServers.mock.callCount(), 0)
+    assert.equal(init.mock.callCount(), 2)
+    assert.equal(init.mock.calls[1]?.arguments[1], config)
+    assert.ok(
+      f.messages.some(
+        message => message.offerId === 'turn!retry' && message.answer
+      )
+    )
+  })
+}
 
 void test('a pending outgoing offer is discarded after its state resets', async t => {
   const f = fixture(t)

@@ -1119,9 +1119,8 @@ export const createSignalHandler = (
       return
     }
 
-    const answerConfig = isRelayOffer(offerId)
-      ? await loadRelayConfig()
-      : config
+    const answerConfig =
+      canLoadRelay && isRelayOffer(offerId) ? await loadRelayConfig() : config
     if (isLeaving()) {
       return
     }
