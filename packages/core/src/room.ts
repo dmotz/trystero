@@ -174,6 +174,8 @@ export type RoomOptions = {
   identity?: UserIdentityConfig
   maxReceiveBytes?: number
   onBeforeLeave?: () => void
+  onReannounce?: () => void
+  getDiscoveredPeers?: () => string[]
 }
 
 type RoomLifecycleState =
@@ -250,7 +252,9 @@ export const createRoomWithBridge = <
     maxUsers,
     identity,
     maxReceiveBytes,
-    onBeforeLeave
+    onBeforeLeave,
+    onReannounce = noOp,
+    getDiscoveredPeers = () => []
   } = roomOptions
 
   if (maxUsers !== undefined && !isPosSafeInt(maxUsers)) {
@@ -1821,6 +1825,8 @@ export const createRoomWithBridge = <
       return Date.now() - start
     },
 
+    reannounce: onReannounce,
+    getDiscoveredPeers,
     getSelf: async (): Promise<SelfInfo> => {
       const [user, info] = await awaitSelfState()
       return {

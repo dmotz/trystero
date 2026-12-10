@@ -646,6 +646,10 @@ export const joinRoom: JoinRoom<NostrRoomConfig> =
 export const getRelaySockets = (): Record<string, WebSocket> =>
   relayManager.getSockets()
 
+export const refreshRelaySubscriptions = (): void =>
+  relayManager.forEachOpen(resubscribeOnReconnect)
+
+export {createEvent, createSigner, subscribe} from './protocol'
 export {
   clearUserIdentity,
   createUserIdentity,

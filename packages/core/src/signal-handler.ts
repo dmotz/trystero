@@ -162,6 +162,13 @@ export const getConnectedPeerHealth = (
       : 'live'
 }
 
+const directIceTimeoutMs = 7_500
+const turnCredentialTimeoutMs = 5_000
+// Offer IDs are authenticated with the signaling payload. This discriminator
+// lets the answering side distinguish a new relay attempt from a replay.
+const relayOfferPrefix = 'turn!'
+const isRelayOffer = (offerId: string): boolean =>
+  offerId.startsWith(relayOfferPrefix)
 const offerPostAnswerTtlMs = 23_333
 const offerTtl = 57_333
 const offerIdSize = 12
@@ -474,6 +481,43 @@ export const createSignalHandler = (
   >(512)
   const inFlightOfferDecrypts = new Map<string, Promise<Signal | null>>()
 
+  const relayAttempts = new WeakSet<PeerState>()
+  const directRetry = new WeakMap<PeerHandle, () => void>()
+  const canLoadRelay = Boolean(config.loadTurnServers && !hasTurnServer(config))
+  let relayConfigRequest: Promise<BaseRoomConfig> | undefined
+
+  const loadRelayConfig = (): Promise<BaseRoomConfig> => {
+    const load = config.loadTurnServers
+    if (!load) {
+      return Promise.resolve(config)
+    }
+    if (relayConfigRequest) {
+      return relayConfigRequest
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(mkErr('timed out waiting for TURN credentials')),
+        turnCredentialTimeoutMs
+      )
+      unrefTimer(timer)
+    })
+    relayConfigRequest = Promise.race([Promise.resolve().then(load), deadline])
+      .then(turnConfig => {
+        const relayConfig = {...config, turnConfig}
+        if (!hasTurnServer(relayConfig)) {
+          throw mkErr('TURN credential supplier returned no TURN servers')
+        }
+        return relayConfig
+      })
+      .finally(() => {
+        resetTimer(timer)
+        relayConfigRequest = undefined
+      })
+    return relayConfigRequest
+  }
+
   const getSelfId = (): Promise<string> => selfIdP
 
   const peerTopicOf = (peerId: string): Promise<string> =>
@@ -491,7 +535,8 @@ export const createSignalHandler = (
       return
     }
     state.didReportFailure = true
-    const turnConfigured = hasTurnServer(config)
+    const turnConfigured =
+      hasTurnServer(config) || Boolean(config.loadTurnServers)
     onError?.({
       code: 'peer-connect-failed',
       peerId,
@@ -585,6 +630,11 @@ export const createSignalHandler = (
   ): void => {
     const onClosedOrError = (): void => {
       if (state.offerPeer === peer && state.connection.phase !== 'connected') {
+        const retry = directRetry.get(peer)
+        if (retry) {
+          retry()
+          return
+        }
         if (state.outbound.phase === 'answered') {
           reportSdpFailure(state, peerId)
         }
@@ -630,6 +680,7 @@ export const createSignalHandler = (
       return Promise.resolve(null)
     }
 
+    const relayAttempt = relayAttempts.delete(state)
     const isAllocCanceled = (): boolean =>
       isLeaving() ||
       state.outbound.phase !== 'allocating' ||
@@ -641,14 +692,35 @@ export const createSignalHandler = (
       const localSelfId = getSelfIdNow() ?? (await getSelfId())
       let firstOffer: OfferRecord | undefined
       try {
-        firstOffer = (
-          await checkoutOffers(
-            1,
-            false,
-            (peer, oid) => encryptOffer(peer, localSelfId, oid),
-            offerIdSize
-          )
-        )[0]
+        if (relayAttempt) {
+          const relayConfig = await loadRelayConfig()
+          if (isAllocCanceled()) {
+            return null
+          }
+          // A TURN retry may follow a failed relay subscription or a delayed
+          // credential request. Carry the candidate in the new offer itself.
+          const peer = initPeerFn(true, {...relayConfig, trickleIce: false})
+          const offerId = relayOfferPrefix + genId(offerIdSize)
+          try {
+            firstOffer = {
+              peer,
+              offerId,
+              offer: await encryptOffer(peer, localSelfId, offerId)
+            }
+          } catch (error) {
+            destroyAlive(peer)
+            throw error
+          }
+        } else {
+          firstOffer = (
+            await checkoutOffers(
+              1,
+              false,
+              (peer, oid) => encryptOffer(peer, localSelfId, oid),
+              offerIdSize
+            )
+          )[0]
+        }
       } catch (error) {
         if (isAllocCanceled()) {
           return null
@@ -884,6 +956,71 @@ export const createSignalHandler = (
     state.outbound.bufferedCandidates.forEach(sendCandidate)
   }
 
+  const armRelayRetry = (
+    state: PeerState,
+    peerId: string,
+    peer: PeerHandle,
+    offerId: string,
+    relayId: number,
+    signalPeer: SignalPeer
+  ): void => {
+    if (
+      !canLoadRelay ||
+      isRelayOffer(offerId) ||
+      state.outbound.phase !== 'answered'
+    ) {
+      return
+    }
+    const tryRelay = (): void => {
+      directRetry.delete(peer)
+      if (
+        isLeaving() ||
+        state.connection.phase === 'connected' ||
+        state.outbound.phase !== 'answered' ||
+        state.outbound.peer !== peer
+      ) {
+        return
+      }
+      peer.setHandlers({close: noOp, error: noOp})
+      resetOfferState(state)
+      relayAttempts.add(state)
+      state.relaySlots[relayId] = {phase: 'reserved'}
+      void handleAnnouncement(relayId, peerId, signalPeer).catch(error => {
+        if (!isLeaving()) {
+          reportSdpFailure(state, peerId)
+          logErr('signal', error)
+        }
+      })
+    }
+    directRetry.set(peer, tryRelay)
+    const directAttempt = state.outbound
+    resetTimer(directAttempt.expiryTimer)
+    const expiryTimer = setTimeout(() => {
+      const iceState = peer.connection.iceConnectionState
+      if (state.outbound !== directAttempt && state.offerPeer !== peer) {
+        directRetry.delete(peer)
+        return
+      }
+      if (iceState !== 'connected' && iceState !== 'completed') {
+        tryRelay()
+      } else if (
+        state.outbound.phase === 'answered' &&
+        state.outbound.peer === peer
+      ) {
+        state.outbound = {
+          ...state.outbound,
+          expiryTimer: createOfferExpiryTimer(
+            peerId,
+            offerId,
+            offerPostAnswerTtlMs - directIceTimeoutMs
+          )
+        }
+      }
+    }, directIceTimeoutMs)
+    unrefTimer(expiryTimer)
+    state.outbound = {...directAttempt, expiryTimer}
+  }
+
   const replayExistingAnswerIfMatch = async (
     state: PeerState,
     relayId: number,
@@ -958,10 +1095,15 @@ export const createSignalHandler = (
       return
     }
 
+    const mayReplaceAnswer = (state: PeerState): boolean =>
+      isRelayOffer(offerId) &&
+      state.inbound.phase === 'answering' &&
+      !isRelayOffer(state.inbound.offerId)
     const existingState = peerStates.get(peerId)
     if (
       existingState &&
-      (existingState.inbound.phase === 'answering' ||
+      ((existingState.inbound.phase === 'answering' &&
+        !mayReplaceAnswer(existingState)) ||
         existingState.outbound.phase === 'answered')
     ) {
       return replayExistingAnswerIfMatch(
@@ -991,9 +1133,21 @@ export const createSignalHandler = (
       return
     }
 
+    const answerConfig = isRelayOffer(offerId)
+      ? {
+          ...(canLoadRelay ? await loadRelayConfig() : config),
+          trickleIce: false
+        }
+      : config
+    if (isLeaving()) {
+      return
+    }
     const state = getState(peerStates, peerId)
     if (state.connection.phase === 'connected') {
       return
+    }
+    if (mayReplaceAnswer(state) && state.inbound.phase === 'answering') {
+      clearAnswering(state, state.inbound.peer)
     }
     if (
       state.inbound.phase === 'answering' ||
@@ -1021,7 +1175,7 @@ export const createSignalHandler = (
       return
     }
 
-    const answerPeer = initPeerFn(false, config)
+    const answerPeer = initPeerFn(false, answerConfig)
     const replay: AnswerReplayState = {
       offer,
       offerId,
@@ -1187,7 +1341,9 @@ export const createSignalHandler = (
     peerId: string,
     answer: string,
     offerId: string | undefined,
-    peer: PeerHandle | undefined
+    peer: PeerHandle | undefined,
+    relayId: number,
+    signalPeer: SignalPeer
   ): Promise<void> => {
     if (!offerId) {
       return
@@ -1251,6 +1407,7 @@ export const createSignalHandler = (
       resetOfferState(state)
       transitionOutboundToAnswered(state, peerId, peer, offerId)
       bindOfferPeerHandlers(state, peerId, peer)
+      armRelayRetry(state, peerId, peer, offerId, relayId, signalPeer)
       void peer.signal(plainAnswer)
       return
     }
@@ -1267,6 +1424,7 @@ export const createSignalHandler = (
 
     const offerPeer = state.outbound.peer
     transitionOutboundToAnswered(state, peerId, offerPeer, offerId)
+    armRelayRetry(state, peerId, offerPeer, offerId, relayId, signalPeer)
     void offerPeer.signal(plainAnswer)
   }
 
@@ -1397,7 +1555,14 @@ export const createSignalHandler = (
             return
           }
           if (answer) {
-            await handleAnswer(peerId, answer, offerId, peer)
+            await handleAnswer(
+              peerId,
+              answer,
+              offerId,
+              peer,
+              relayId,
+              signalPeer
+            )
           }
         } catch (err) {
           if (!isLeaving()) {

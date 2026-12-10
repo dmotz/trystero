@@ -187,6 +187,7 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
     let resolvedSelfId: string | undefined
     let onPeerConnect = noOp as (peer: PeerHandle, peerId: string) => void
     let reannounceAfterDisconnect = noOp
+    let requeueAnnounce = noOp
     let stopRelays = noOp
 
     const isRoomInactive = (): boolean => roomState.phase !== 'active'
@@ -300,6 +301,12 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
         ...(effectiveConfig.maxReceiveBytes === undefined
           ? {}
           : {maxReceiveBytes: effectiveConfig.maxReceiveBytes}),
+        onReannounce: () => {
+          if (!isRoomInactive() && !effectiveConfig.passive) {
+            requeueAnnounce()
+          }
+        },
+        getDiscoveredPeers: () => [...peerStates.keys()],
         onBeforeLeave: () => {
           if (roomState.phase === 'active') {
             roomState = {phase: 'leaving-flush'}
@@ -462,7 +469,6 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
 
       const isPassive = Boolean(effectiveConfig.passive)
       let syncOverlayNeighbors = noOp
-      let requeueAnnounce = noOp
 
       reannounceAfterDisconnect = () => {
         syncOverlayNeighbors()

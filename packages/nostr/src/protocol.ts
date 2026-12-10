@@ -9,7 +9,7 @@ export type NostrSigner = {
 export const tag = 'x'
 export const eventMsgType = 'EVENT'
 
-const subscribeClockSkewSeconds = 60
+const subscribeClockSkewSeconds = 120
 
 const nativeToHex = (
   Uint8Array.prototype as Uint8Array & {
@@ -79,3 +79,10 @@ export const createEvent = async (
     }
   ])
 }
+
+export const subscribe = (id: string, topic: string): string =>
+  toJson([
+    'REQ',
+    id,
+    {kinds: [topicToKind(topic)], since: subscribeSince(), ['#' + tag]: [topic]}
+  ])
