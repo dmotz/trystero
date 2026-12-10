@@ -53,7 +53,7 @@ export interface BaseRoomConfig {
   rtcConfig?: RTCConfiguration
   rtcPolyfill?: typeof RTCPeerConnection
   turnConfig?: TurnServerConfig[]
-  /** Supply short-lived TURN credentials after direct ICE fails. */
+  /** Supply short-lived TURN credentials after direct ICE fails. The request may time out. */
   loadTurnServers?: () => Promise<TurnServerConfig[]>
 }
 

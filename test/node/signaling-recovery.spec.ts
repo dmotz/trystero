@@ -168,6 +168,80 @@ const testTurn = [
   {urls: 'turn:relay.invalid', username: 'fixture', credential: 'fixture'}
 ]
 
+const startTurnRetry = async (
+  t: TestContext,
+  f: ReturnType<typeof fixture>,
+  peerId: string
+) => {
+  const start = f.messages.length
+  await f.receive({peerId})
+  const offer = f.messages.slice(start).find(message => message.offer)
+  assert.ok(offer?.offerId)
+  await f.receive({peerId, offerId: offer.offerId, answer: 'answer'})
+  t.mock.timers.tick(7500)
+  await settle()
+}
+
+void test('a TURN supplier that never settles releases the allocation and relay slot', async t => {
+  let requests = 0
+  const loadTurnServers = t.mock.fn(() => {
+    requests++
+    return requests === 1
+      ? new Promise<typeof testTurn>(() => {})
+      : Promise.reject(new Error('credential issuer unavailable'))
+  })
+  const f = fixture(t, {appId: 'recovery-test', loadTurnServers})
+  const peerId = higherPeerId(selfId)
+
+  await startTurnRetry(t, f, peerId)
+  const first = f.ctx.peerStates.get(peerId)!
+  assert.equal(first.outbound.phase, 'allocating')
+  assert.equal(first.relaySlots[0]?.phase, 'reserved')
+
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.equal(first.outbound.phase, 'idle')
+  assert.equal(first.relaySlots[0], undefined)
+
+  await startTurnRetry(t, f, peerId)
+  assert.equal(loadTurnServers.mock.callCount(), 2)
+  assert.equal(f.ctx.peerStates.has(peerId), false)
+})
+
+void test('late TURN credentials cannot resume an expired offer or replace a new request', async t => {
+  const resolveRequests: ((servers: typeof testTurn) => void)[] = []
+  const loadTurnServers = t.mock.fn(
+    () => new Promise<typeof testTurn>(resolve => resolveRequests.push(resolve))
+  )
+  const f = fixture(t, {appId: 'recovery-test', loadTurnServers})
+  const init = t.mock.fn(f.ctx.initPeer)
+  f.ctx.initPeer = init
+  const firstPeerId = higherPeerId(selfId)
+  const nextPeerId = higherPeerId(firstPeerId)
+
+  await startTurnRetry(t, f, firstPeerId)
+  t.mock.timers.tick(5000)
+  await settle()
+  await startTurnRetry(t, f, nextPeerId)
+  assert.equal(loadTurnServers.mock.callCount(), 2)
+
+  resolveRequests[0]!([{...testTurn[0]!, urls: 'turn:expired.invalid'}])
+  await settle()
+  assert.equal(init.mock.callCount(), 0)
+  assert.equal(f.ctx.peerStates.get(nextPeerId)?.outbound.phase, 'allocating')
+
+  resolveRequests[1]!(testTurn)
+  await settle()
+  assert.equal(init.mock.callCount(), 1)
+  assert.equal(init.mock.calls[0]?.arguments[1]?.turnConfig, testTurn)
+  assert.ok(
+    f.messages.some(
+      message =>
+        message.peerId === selfId && message.offerId?.startsWith('turn!')
+    )
+  )
+})
+
 void test('a delayed TURN initiator creates a fresh offer after direct ICE times out', async t => {
   const loadTurnServers = t.mock.fn(async () => testTurn)
   const f = fixture(t, {appId: 'recovery-test', loadTurnServers})

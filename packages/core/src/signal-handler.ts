@@ -163,6 +163,7 @@ export const getConnectedPeerHealth = (
 }
 
 const directIceTimeoutMs = 7_500
+const turnCredentialTimeoutMs = 5_000
 // Offer IDs are authenticated with the signaling payload. This discriminator
 // lets the answering side distinguish a new relay attempt from a replay.
 const relayOfferPrefix = 'turn!'
@@ -490,8 +491,19 @@ export const createSignalHandler = (
     if (!load) {
       return Promise.resolve(config)
     }
-    relayConfigRequest ??= Promise.resolve()
-      .then(load)
+    if (relayConfigRequest) {
+      return relayConfigRequest
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(mkErr('timed out waiting for TURN credentials')),
+        turnCredentialTimeoutMs
+      )
+      unrefTimer(timer)
+    })
+    relayConfigRequest = Promise.race([Promise.resolve().then(load), deadline])
       .then(turnConfig => {
         const relayConfig = {...config, turnConfig}
         if (!hasTurnServer(relayConfig)) {
@@ -500,6 +512,7 @@ export const createSignalHandler = (
         return relayConfig
       })
       .finally(() => {
+        resetTimer(timer)
         relayConfigRequest = undefined
       })
     return relayConfigRequest
