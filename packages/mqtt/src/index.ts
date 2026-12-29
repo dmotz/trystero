@@ -437,7 +437,6 @@ export type * from '@trystero-p2p/core/types'
 
 export const defaultRelayUrls: string[] = [
   'wss://broker.emqx.io:8084/mqtt',
-  'wss://public:public@public.cloud.shiftr.io',
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://test.mosquitto.org:8081/mqtt'
 ]
