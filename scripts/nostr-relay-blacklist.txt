@@ -1,0 +1,3 @@
+# Blacklisted Nostr relays excluded by scripts/update-nostr-relays.ts.
+# One domain/hostname (blocks the second-level domain and all its subdomains) or path-scoped wss:// URL per line.
+bucket.coracle.social
