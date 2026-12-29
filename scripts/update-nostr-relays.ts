@@ -199,8 +199,11 @@ const multiPartPublicSuffixes = new Set([
   'us.com'
 ])
 
-const getDomainGroup = (url: string): string => {
-  const parts = new URL(url).hostname.toLowerCase().split('.')
+const getHostDomainGroup = (hostname: string): string => {
+  const parts = hostname
+    .toLowerCase()
+    .replace(/^\.+|\.+$/g, '')
+    .split('.')
   if (parts.length <= 2) {
     return parts.join('.')
   }
@@ -209,6 +212,9 @@ const getDomainGroup = (url: string): string => {
     ? parts.slice(-3).join('.')
     : suffix
 }
+
+const getDomainGroup = (url: string): string =>
+  getHostDomainGroup(new URL(url).hostname)
 
 const normalize = (value: string): string | undefined => {
   try {
@@ -335,6 +341,69 @@ const nostrIndexPath = new URL(
   '../packages/nostr/src/index.ts',
   import.meta.url
 )
+const blacklistPath = new URL('./nostr-relay-blacklist.txt', import.meta.url)
+
+type Blacklist = {
+  domains: Set<string>
+  urls: Set<string>
+}
+
+const emptyBlacklist: Blacklist = {
+  domains: new Set(),
+  urls: new Set()
+}
+
+const parseBlacklist = (source: string): Blacklist => {
+  const domains = new Set<string>()
+  const urls = new Set<string>()
+  const addDomain = (host: string): void => {
+    const domain = getHostDomainGroup(host)
+    if (domain) {
+      domains.add(domain)
+    }
+  }
+  for (const rawLine of source.split(/\r?\n/)) {
+    const entry = rawLine.replace(/#.*$/, '').trim().toLowerCase()
+    if (!entry) {
+      continue
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//.test(entry)) {
+      const parsed = new URL(entry)
+      const path = parsed.pathname.replace(/\/+$/, '')
+      if (path) {
+        urls.add(`${parsed.hostname.toLowerCase()}${path}`)
+      } else {
+        addDomain(parsed.hostname)
+      }
+    } else if (entry.includes('/')) {
+      const [host, ...rest] = entry.split('/')
+      const path = `/${rest.join('/')}`.replace(/\/+$/, '')
+      if (host) {
+        if (path) {
+          urls.add(`${host}${path}`)
+        } else {
+          addDomain(host)
+        }
+      }
+    } else {
+      addDomain(entry)
+    }
+  }
+  return {domains, urls}
+}
+
+const isBlacklisted = (url: string, blacklist: Blacklist): boolean => {
+  if (blacklist.domains.size === 0 && blacklist.urls.size === 0) {
+    return false
+  }
+  const parsed = new URL(url)
+  const host = parsed.hostname.toLowerCase()
+  const path = parsed.pathname.replace(/\/+$/, '')
+  if (path && blacklist.urls.has(`${host}${path}`)) {
+    return true
+  }
+  return blacklist.domains.has(getHostDomainGroup(host))
+}
 
 const quoteUrl = (url: string): string =>
   JSON.stringify(url).replace(/'/g, "\\'").replace(/^"|"$/g, "'")
@@ -719,11 +788,13 @@ const buildCandidates = ({
   reports,
   nip65Stats,
   incumbents,
+  blacklist = emptyBlacklist,
   nowSeconds
 }: {
   reports: readonly Report[]
   nip65Stats: Nip65Stats
   incumbents: ReadonlySet<string>
+  blacklist?: Blacklist
   nowSeconds: number
 }): {reportedCount: number; candidates: Candidate[]} => {
   const latest = new Map<string, Map<string, Report>>()
@@ -733,6 +804,7 @@ const buildCandidates = ({
     )
     if (
       !url ||
+      isBlacklisted(url, blacklist) ||
       report.created_at < nowSeconds - maxAgeSeconds ||
       report.created_at > nowSeconds + 300
     ) {
@@ -1102,11 +1174,20 @@ const probeTrystero = async (
 }
 
 const main = async (browser: Browser, siteUrl: string) => {
-  const initialSource = await readFile(nostrIndexPath, 'utf8')
-  const incumbents = parseDefaultRelayUrls(initialSource)
+  const [initialSource, blacklistSource] = await Promise.all([
+    readFile(nostrIndexPath, 'utf8'),
+    readFile(blacklistPath, 'utf8')
+  ])
+  const blacklist = parseBlacklist(blacklistSource)
+  const incumbents = new Set(
+    [...parseDefaultRelayUrls(initialSource)].filter(
+      url => !isBlacklisted(url, blacklist)
+    )
+  )
   updateDefaultRelayUrls(initialSource, [])
+  const blacklistCount = blacklist.domains.size + blacklist.urls.size
   log(
-    `Discovering and ranking relay candidates (${incumbents.size} eligible incumbents); target ${targetCount} defaults`
+    `Discovering and ranking relay candidates (${incumbents.size} eligible incumbents, ${blacklistCount} blacklisted entries); target ${targetCount} defaults`
   )
   const nowSeconds = Math.floor(Date.now() / 1000)
   const dayAnchorSeconds = Math.floor(nowSeconds / daySeconds) * daySeconds
@@ -1118,6 +1199,7 @@ const main = async (browser: Browser, siteUrl: string) => {
     reports,
     nip65Stats,
     incumbents,
+    blacklist,
     nowSeconds
   })
 
@@ -1500,12 +1582,63 @@ try {
       ['wss://slow-winner.example.com', 'wss://fast-second.example.org']
     )
 
-    // Incumbency hysteresis boosts healthy incumbents without rescuing ineligible relays.
+    // Blacklist parsing, second-level domain matching, and candidate exclusion.
+    const repoBlacklist = parseBlacklist(await readFile(blacklistPath, 'utf8'))
+    assert.equal(
+      isBlacklisted('wss://bucket.coracle.social', repoBlacklist),
+      true
+    )
+    assert.equal(
+      isBlacklisted('wss://sub.bucket.coracle.social', repoBlacklist),
+      true
+    )
+    assert.equal(
+      isBlacklisted('wss://relay.coracle.social', repoBlacklist),
+      true
+    )
+    assert.equal(isBlacklisted('wss://coracle.social', repoBlacklist), true)
+    assert.equal(isBlacklisted('wss://notcoracle.social', repoBlacklist), false)
+    const customBlacklist = parseBlacklist(
+      [
+        '# comment',
+        '  ',
+        'Example.ORG # inline comment',
+        'relay.blocked.co.uk',
+        'wss://path.example.net/bad/',
+        'wss://exact.other.net/'
+      ].join('\n')
+    )
+    assert.equal(isBlacklisted('wss://example.org', customBlacklist), true)
+    assert.equal(isBlacklisted('wss://sub.example.org', customBlacklist), true)
+    assert.equal(isBlacklisted('wss://notexample.org', customBlacklist), false)
+    assert.equal(isBlacklisted('wss://blocked.co.uk', customBlacklist), true)
+    assert.equal(
+      isBlacklisted('wss://other.blocked.co.uk', customBlacklist),
+      true
+    )
+    assert.equal(isBlacklisted('wss://safe.co.uk', customBlacklist), false)
+    assert.equal(
+      isBlacklisted('wss://path.example.net/bad', customBlacklist),
+      true
+    )
+    assert.equal(
+      isBlacklisted('wss://path.example.net/good', customBlacklist),
+      false
+    )
+    assert.equal(isBlacklisted('wss://exact.other.net', customBlacklist), true)
+    assert.equal(
+      isBlacklisted('wss://sibling.other.net', customBlacklist),
+      true
+    )
+
+    // Incumbency hysteresis boosts healthy incumbents without rescuing ineligible or blacklisted relays.
     const {candidates: rankedCandidates} = buildCandidates({
       reports: [
         ...makeMonitorReports('wss://challenger.example.com'),
         ...makeMonitorReports('wss://incumbent.example.org'),
-        ...makeMonitorReports('wss://newbie.example.net')
+        ...makeMonitorReports('wss://newbie.example.net'),
+        ...makeMonitorReports('wss://bucket.coracle.social'),
+        ...makeMonitorReports('wss://relay.coracle.social')
       ],
       nip65Stats: aggregateNip65Events(
         [1, 2, 3].flatMap(i => [
@@ -1516,7 +1649,9 @@ try {
             content: '',
             tags: [
               ['r', 'wss://challenger.example.com'],
-              ['r', 'wss://incumbent.example.org']
+              ['r', 'wss://incumbent.example.org'],
+              ['r', 'wss://bucket.coracle.social'],
+              ['r', 'wss://relay.coracle.social']
             ]
           },
           {
@@ -1534,8 +1669,10 @@ try {
       ),
       incumbents: new Set([
         'wss://incumbent.example.org',
-        'wss://newbie.example.net'
+        'wss://newbie.example.net',
+        'wss://bucket.coracle.social'
       ]),
+      blacklist: repoBlacklist,
       nowSeconds
     })
     assert.deepEqual(
