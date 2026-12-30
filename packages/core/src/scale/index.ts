@@ -185,7 +185,7 @@ export const scale = (
       unrefTimer(timeoutTimer)
       const fallbackDialTimer = setTimeout(() => {
         transitionPromotionToDialing(id, token)
-      }, 150)
+      }, 500)
       unrefTimer(fallbackDialTimer)
       pendingMediaPeers.set(id, {
         phase: 'awaiting-ack',
@@ -196,7 +196,7 @@ export const scale = (
         timeoutTimer,
         fallbackDialTimer
       })
-      manager.requireDirectPeer(id, {dial: false})
+      manager.reserveInboundDirectPeer(id)
       void mediaControlAction.send({op: 'connect'}, {target: id}).catch(err => {
         const direct = kernel.getPeerHandle(id, false)
         if (direct && manager.isDirectPeer(id)) {
@@ -229,12 +229,7 @@ export const scale = (
     })
 
     const provider: KernelScaleProvider = {
-      isDirectPeer: manager.isDirectPeer,
-      isVirtualPeer: manager.isVirtualPeer,
-      getRoute: manager.getRoute,
-      getSnapshot: manager.getSnapshot,
-      handleFrame: manager.handleFrame,
-      addDirectPeer: manager.addDirectPeer,
+      ...manager,
       removeDirectPeer: (peerId, peer, reason) => {
         if (reason) {
           rejectPromotion(peerId, reason)
@@ -242,31 +237,19 @@ export const scale = (
         manager.removeDirectPeer(peerId, peer, reason)
       },
       prepareMediaPeer,
-      setPeerMediaPinned: manager.setPeerMediaPinned,
       broadcastInline: (frame, onProgress, signal) =>
         manager.canBroadcastDirectMesh()
           ? false
           : manager.broadcastInline(frame, onProgress, signal),
       requireDirectPeer: id => manager.requireDirectPeer(id),
-      notePeerDiscovered: manager.notePeerDiscovered,
-      shouldConnectPeer: manager.shouldConnectPeer,
-      getTargetNeighbors: manager.getTargetNeighbors,
-      setOnTargetsChanged: manager.setOnTargetsChanged,
-      announceLeave: manager.announceLeave,
       destroy: () => {
         rejectAllPromotions(peerDisconnectedErr)
         manager.destroy()
       },
-      getPeerUserId: manager.getPeerUserId,
-      setPeerSignPublicKey: manager.setPeerSignPublicKey,
-      setLocalRoleCertificate: manager.setLocalRoleCertificate,
       markPeerBanned: peerId => {
         rejectPromotion(peerId, peerBannedErr)
         manager.markPeerBanned(peerId)
-      },
-      unmarkPeerBanned: manager.unmarkPeerBanned,
-      isPeerBanned: manager.isPeerBanned,
-      registerActionAuthority: manager.registerActionAuthority
+      }
     }
 
     kernel.onRoomIdChanged(manager.setRoomId)

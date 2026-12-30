@@ -4,7 +4,11 @@ import {
   jwkToCompactPub,
   type EndpointIdentity
 } from '../identity'
-import type {MaybePromise, PeerHandle} from '../internal-types'
+import type {
+  ConnectionDirection,
+  MaybePromise,
+  PeerHandle
+} from '../internal-types'
 import type {PeerDataTransport} from '../peer-transport'
 import type {
   RoleCertificate,
@@ -40,12 +44,7 @@ import {
 } from './crypto-frame'
 import {createOverlayDataPlane} from './data-plane'
 import {createDescriptorStore} from './descriptors'
-import {
-  createOverlayRouter,
-  defaultQuarantineTtlMs,
-  defaultRequiredPeerIdleTtlMs,
-  type OverlayRouter
-} from './routing'
+import {createOverlayRouter, type OverlayRouter} from './routing'
 import {createOverlaySequencer} from './seq'
 import {
   defaultDescriptorTtlMs,
@@ -75,6 +74,7 @@ export type OverlayManagerDeps = {
   unreachableGraceMs?: number
   requiredPeerIdleTtlMs?: number
   quarantineTtlMs?: number
+  bootstrapSettleMs?: number
   maxUsers?: number
   getLocalEndpointIdentity?: () => MaybePromise<EndpointIdentity>
   getLocalUserIdentity?: () => MaybePromise<UserIdentity>
@@ -112,15 +112,14 @@ export type OverlayManager = {
     signal?: AbortSignal
   ) => boolean | Promise<boolean>
   sendUnicast: (targetPeerId: string, frame: Uint8Array) => void
+  reserveInboundDirectPeer: (peerId: string) => void
   requireDirectPeer: (peerId: string, options?: {dial?: boolean}) => void
   setPeerMediaPinned: (peerId: string, pinned: boolean) => void
   acceptMediaConnectRequest: (fromPeerId: string) => boolean
   notePeerDiscovered: (peerId: string) => boolean
-  shouldConnectPeer: (
-    peerId: string,
-    direction: 'outbound' | 'inbound'
-  ) => boolean
+  shouldConnectPeer: (peerId: string, direction: ConnectionDirection) => boolean
   getTargetNeighbors: () => Set<string>
+  syncTargets: () => void
   setOnTargetsChanged: (cb: (targetPeerIds: string[]) => void) => void
   announceLeave: () => Promise<void>
   destroy: () => void
@@ -188,8 +187,9 @@ export const createOverlayManager = ({
   config: rawConfig,
   descriptorTtlMs = defaultDescriptorTtlMs,
   unreachableGraceMs = defaultUnreachableGraceMs,
-  requiredPeerIdleTtlMs = defaultRequiredPeerIdleTtlMs,
-  quarantineTtlMs = defaultQuarantineTtlMs,
+  requiredPeerIdleTtlMs,
+  quarantineTtlMs,
+  bootstrapSettleMs,
   maxUsers,
   getLocalEndpointIdentity,
   getLocalUserIdentity,
@@ -230,6 +230,7 @@ export const createOverlayManager = ({
       .then(u => {
         if (u?.userId && !isDestroyed()) {
           localUserId = u.userId
+          router?.bumpTopologyVersion()
         }
       })
       .catch(noOp)
@@ -275,7 +276,7 @@ export const createOverlayManager = ({
       descriptors?.syncSelfIdChange(prevSelfId, selfId)
       seq.syncSeqFloor(selfId)
       router?.recomputeTopologyAndRoutes()
-      router?.scheduleTargetsNotification()
+      router?.syncTargets()
       return
     }
     seq.syncSeqFloor(selfId)
@@ -327,36 +328,44 @@ export const createOverlayManager = ({
       throw err
     }))
 
-  const descriptors = createDescriptorStore({
+  const getDirectPeer = (id: string) => activeDirectPeers.get(id)
+  const getLocalUserId = () => localUserId
+  const isVirtualPeer = (id: string) => router.virtualTransports.has(id)
+  const sharedDeps = {
     appId,
+    isDestroyed,
+    getSelfId: () => selfId,
+    getRoomId: () => roomId,
+    isDirectPeer: (id: string) => activeDirectPeers.has(id),
+    getDirectPeerIds: () => activeDirectPeers.keys(),
+    getDirectPeerCount: () => activeDirectPeers.size,
+    isPeerBanned
+  }
+  const evictVirtualPeer = (peerId: string, reason: Error): void => {
+    dataPlane.purgePeerDataState(peerId)
+    router.removeVirtualPeer(peerId, reason, true)
+  }
+
+  const descriptors = createDescriptorStore({
+    ...sharedDeps,
     password,
     descriptorTtlMs,
     maxUsers,
     seq,
-    isDestroyed,
     canPublish: () => lifecycle === 'active',
-    getSelfId: () => selfId,
-    getRoomId: () => roomId,
-    getLocalUserId: () => localUserId,
+    getLocalUserId,
     getLocalUserIdentity,
     loadLocalCryptoIdentity,
     syncSelfIdFromIdentity,
-    isDirectPeer: id => activeDirectPeers.has(id),
-    isVirtualPeer: id => router.isVirtualPeer(id),
-    getDirectPeerIds: () => activeDirectPeers.keys(),
-    getDirectPeerCount: () => activeDirectPeers.size,
+    isVirtualPeer,
     getDiscoveredCandidateCount: () => router.getDiscoveredCandidateCount(),
     computeEffectiveTargets: () => router.computeEffectiveTargets(),
     sendToDirectNeighbor,
-    isPeerBanned,
     recordSignatureFailure: () => {
       stats.signatureFailures++
     },
     onTopologyChanged: () => router.recomputeTopologyAndRoutes(),
-    onEvictVirtualPeer: (peerId, reason) => {
-      dataPlane.purgePeerDataState(peerId)
-      router.evictVirtualPeerNow(peerId, reason)
-    },
+    onEvictVirtualPeer: evictVirtualPeer,
     onOriginDescriptorVerified: (peerId, encKeyRotated) => {
       if (encKeyRotated) {
         dataPlane.invalidatePairwiseKey(peerId)
@@ -369,50 +378,37 @@ export const createOverlayManager = ({
   })
 
   const dataPlane = createOverlayDataPlane({
-    appId,
+    ...sharedDeps,
     seq,
     descriptors,
     getRouter: () => router,
     stats,
-    isDestroyed,
-    getSelfId: () => selfId,
-    getRoomId: () => roomId,
     loadLocalCryptoIdentity,
     syncSelfIdFromIdentity,
-    getDirectPeer: id => activeDirectPeers.get(id),
-    isDirectPeer: id => activeDirectPeers.has(id),
-    getDirectPeerIds: () => activeDirectPeers.keys(),
-    getDirectPeerCount: () => activeDirectPeers.size,
+    getDirectPeer,
     hasUsableDirectPeer,
     sendToDirectNeighbor,
-    isPeerBanned,
     getActionRequiredRoles: type => actionAuthorities.get(type),
     authorizePeerAction,
     onDeliverData
   })
 
   const router: OverlayRouter = createOverlayRouter({
-    appId,
+    ...sharedDeps,
     password,
     maxDirectPeers: config.maxDirectPeers,
     unreachableGraceMs,
     requiredPeerIdleTtlMs,
     quarantineTtlMs,
+    bootstrapSettleMs,
     descriptors,
-    isDestroyed,
-    getSelfId: () => selfId,
-    getRoomId: () => roomId,
-    getDirectPeer: id => activeDirectPeers.get(id),
-    isDirectPeer: id => activeDirectPeers.has(id),
-    getDirectPeerIds: () => activeDirectPeers.keys(),
-    getDirectPeerCount: () => activeDirectPeers.size,
-    isPeerBanned,
-    createVirtualTransport: id => dataPlane.createVirtualTransport(id),
-    onVirtualTransportDetached: (id, transport) =>
-      dataPlane.onVirtualTransportDetached(id, transport),
+    getLocalUserId,
+    getDirectPeer,
+    createVirtualTransport: dataPlane.createVirtualTransport,
+    onVirtualTransportDetached: dataPlane.onVirtualTransportDetached,
     onVirtualPeerJoin,
     onVirtualPeerLeave,
-    onVirtualPeerReady: id => dataPlane.flushBufferedForOrigin(id)
+    onVirtualPeerReady: dataPlane.flushBufferedForOrigin
   })
 
   void loadLocalCryptoIdentity().catch(err => {
@@ -421,27 +417,20 @@ export const createOverlayManager = ({
     }
   })
 
-  const purgePeerFromGraph = (peerId: string): void => {
-    descriptors.purgePeer(peerId)
-    router.purgePeerRoutingState(peerId)
-    dataPlane.purgePeerDataState(peerId)
-  }
-
   const applyPeerBan = (peerId: string): void => {
     const wasDirect = neighbors.get(peerId)?.phase === 'direct'
     transitionNeighborSlot(peerId, {phase: 'banned'})
-    if (wasDirect) {
-      router.clearCapacityRejected()
-    }
-    router.purgeConnectionPolicyPeer(peerId)
     descriptors.markLeft(
       peerId,
       descriptors.getDescriptor(peerId)?.seq ?? Number.MAX_SAFE_INTEGER
     )
-    router.purgePeerRoutingState(peerId)
-    dataPlane.purgePeerDataState(peerId)
-    router.evictVirtualPeerNow(peerId, peerBannedErr)
-    router.recomputeTopologyAndRoutes()
+    if (wasDirect) {
+      dataPlane.purgePeerDataState(peerId)
+      router.onDirectPeerRemoved(peerId)
+    } else {
+      evictVirtualPeer(peerId, peerBannedErr)
+      router.recomputeTopologyAndRoutes()
+    }
     maybePublishDescriptor()
   }
 
@@ -543,14 +532,9 @@ export const createOverlayManager = ({
         prevSlot?.phase === 'buffered' ? prevSlot.frames : undefined
 
       descriptors.clearLeft(peerId)
-      router.clearCapacityRejected(peerId)
       descriptors.addKnownPeer(peerId)
-      router.bumpTopologyVersion()
-      router.clearUnreachableTimer(peerId)
-
-      router.detachVirtualTransport(peerId)
       transitionNeighborSlot(peerId, {phase: 'direct', peer})
-      router.recomputeTopologyAndRoutes()
+      router.onDirectPeerAdded(peerId)
 
       if (queuedFrames) {
         for (const frame of queuedFrames) {
@@ -590,16 +574,16 @@ export const createOverlayManager = ({
           if (violation) {
             router.quarantinePeer(peerId)
             dataPlane.purgePeerDataState(peerId)
-            router.deactivateVirtualPeerNow(peerId, reason!)
+            router.removeVirtualPeer(peerId, reason!)
             router.recomputeTopologyAndRoutes()
             return
           }
-          const existingVTransport = router.getVirtualTransport(peerId)
+          const existingVTransport = router.virtualTransports.get(peerId)
           if (existingVTransport && router.getRoute(peerId)) {
             onVirtualPeerJoin(peerId, existingVTransport)
           } else if (!existingVTransport) {
             if (!descriptors.hasDescriptor(peerId)) {
-              purgePeerFromGraph(peerId)
+              evictVirtualPeer(peerId, peerDisconnectedErr)
             }
             router.recomputeTopologyAndRoutes()
           }
@@ -611,8 +595,7 @@ export const createOverlayManager = ({
             peerId,
             descriptors.getDescriptor(peerId)?.seq ?? 0
           )
-          dataPlane.purgePeerDataState(peerId)
-          router.evictVirtualPeerNow(peerId, reason)
+          evictVirtualPeer(peerId, reason)
           router.recomputeTopologyAndRoutes()
           return
         }
@@ -620,7 +603,7 @@ export const createOverlayManager = ({
           router.quarantinePeer(peerId)
           dataPlane.purgePeerDataState(peerId)
         }
-        router.deactivateVirtualPeerNow(peerId, reason ?? peerDisconnectedErr)
+        router.removeVirtualPeer(peerId, reason ?? peerDisconnectedErr)
         if (violation) {
           router.recomputeTopologyAndRoutes()
         }
@@ -628,35 +611,36 @@ export const createOverlayManager = ({
       }
 
       transitionNeighborSlot(peerId, null)
-      router.clearCapacityRejected()
-      router.bumpTopologyVersion()
       if (isProtocolViolation(reason)) {
         router.quarantinePeer(peerId)
       }
       descriptors.markLeft(peerId)
-      purgePeerFromGraph(peerId)
-      if (reason === peerLeftRoomErr) {
-        router.evictVirtualPeerNow(peerId, reason)
-      }
-      router.recomputeTopologyAndRoutes()
+      dataPlane.purgePeerDataState(peerId)
+      router.onDirectPeerRemoved(peerId)
       maybePublishDescriptor()
     },
-    isDirectPeer: peerId => activeDirectPeers.has(peerId),
-    isVirtualPeer: peerId => router.isVirtualPeer(peerId),
+    isDirectPeer: sharedDeps.isDirectPeer,
+    isVirtualPeer,
     canBroadcastDirectMesh: () =>
       activeDirectPeers.size === 0 ||
-      (router.getVirtualPeerCount() === 0 &&
+      (router.virtualTransports.size === 0 &&
         descriptors.hasConvergedDirectMesh()),
-    getRoute: peerId => router.getRoute(peerId),
+    getRoute: router.getRoute,
     broadcastInline: dataPlane.broadcastInline,
     sendUnicast: dataPlane.sendUnicast,
+    reserveInboundDirectPeer: peerId =>
+      router.requireDirectPeer(peerId, 'reserve'),
     requireDirectPeer: (peerId, options) =>
-      router.requireDirectPeer(peerId, options?.dial !== false),
+      router.requireDirectPeer(
+        peerId,
+        options?.dial === false ? 'lease' : 'dial'
+      ),
     setPeerMediaPinned: router.setPeerMediaPinned,
     acceptMediaConnectRequest: router.acceptMediaConnectRequest,
     notePeerDiscovered: router.notePeerDiscovered,
     shouldConnectPeer: router.shouldConnectPeer,
     getTargetNeighbors: router.getTargetNeighbors,
+    syncTargets: router.syncTargets,
     setOnTargetsChanged: router.setOnTargetsChanged,
     announceLeave: async () => {
       if (lifecycle !== 'active') {
@@ -712,7 +696,10 @@ export const createOverlayManager = ({
         peerId: selfId,
         directPeerIds,
         roomPeerIds: [
-          ...new Set<string>([...directPeerIds, ...router.getVirtualPeerIds()])
+          ...new Set<string>([
+            ...directPeerIds,
+            ...router.virtualTransports.keys()
+          ])
         ].sort(),
         routes: router.getRoutesCopy(),
         stats: {...stats}
@@ -735,7 +722,6 @@ export const createOverlayManager = ({
       }
       transitionNeighborSlot(peerId, null)
       descriptors.clearLeft(peerId)
-      router.bumpTopologyVersion()
       router.recomputeTopologyAndRoutes()
     },
     isPeerBanned,
@@ -752,10 +738,9 @@ export const createOverlayManager = ({
       }
       roomId = effectiveRoomId
 
-      for (const vPeerId of Array.from(router.getVirtualPeerIds())) {
+      for (const vPeerId of Array.from(router.virtualTransports.keys())) {
         if (!activeDirectPeers.has(vPeerId)) {
-          dataPlane.purgePeerDataState(vPeerId)
-          router.evictVirtualPeerNow(vPeerId, peerDisconnectedErr)
+          evictVirtualPeer(vPeerId, peerDisconnectedErr)
         }
       }
 
@@ -766,7 +751,6 @@ export const createOverlayManager = ({
       descriptors.resetForRoomIdChange(activeDirectPeers.keys())
       dataPlane.resetRoomCryptoState()
       router.resetForRoomIdChange()
-      router.refreshPasswordSalt()
       router.recomputeTopologyAndRoutes()
       maybePublishDescriptor()
     }

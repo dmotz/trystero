@@ -1,4 +1,4 @@
-import {actionWireVersion, inspectActionWireHeader} from '../action-wire'
+import {classifyBulkPromotion, inspectActionWireHeader} from '../action-wire'
 import {derivePairwiseAesKey} from '../crypto'
 import {pubJwkToUncompressedBytes} from '../identity'
 import type {MaybePromise, PeerHandle} from '../internal-types'
@@ -42,7 +42,7 @@ import {
   type UnpackedOverlayFrame
 } from './crypto-frame'
 import type {DescriptorStore} from './descriptors'
-import type {OverlayRouter} from './routing'
+import type {DirectRequireMode, OverlayRouter} from './routing'
 import type {OverlaySequencer} from './seq'
 import {maxAllowedHops} from './topology'
 
@@ -278,7 +278,7 @@ export const createOverlayDataPlane = (
   const sendUnicastInternal = (
     targetPeerId: string,
     frame: Uint8Array,
-    promoteDirect: boolean,
+    promoteMode: DirectRequireMode | null,
     strict: boolean
   ): void => {
     if (isOriginInvalid(targetPeerId, roomEpoch)) {
@@ -297,8 +297,8 @@ export const createOverlayDataPlane = (
       return
     }
 
-    if (promoteDirect) {
-      router.requireDirectPeer(targetPeerId, true)
+    if (promoteMode) {
+      router.requireDirectPeer(targetPeerId, promoteMode)
     }
 
     if (!isDirectPeer(targetPeerId)) {
@@ -429,7 +429,7 @@ export const createOverlayDataPlane = (
 
   const createVirtualTransport = (peerId: string): PeerDataTransport => {
     const router = getRouter()
-    const existing = router.getVirtualTransport(peerId)
+    const existing = router.virtualTransports.get(peerId)
     const existingControl = existing
       ? virtualTransportControls.get(existing)
       : undefined
@@ -476,9 +476,12 @@ export const createOverlayDataPlane = (
           throw peerDisconnectedErr
         }
         if (transferId !== undefined) {
-          router.requireDirectPeer(peerId, Boolean(isOffer))
+          const mode = classifyBulkPromotion(bytes, isOffer)
+          if (mode) {
+            router.requireDirectPeer(peerId, mode)
+          }
         }
-        sendUnicastInternal(peerId, bytes, false, true)
+        sendUnicastInternal(peerId, bytes, null, true)
       },
       waitForDrain: signal => {
         if (signal?.aborted || !isReachable()) {
@@ -558,7 +561,6 @@ export const createOverlayDataPlane = (
         }
       }
     })
-    router.setVirtualTransport(peerId, transport)
     return transport
   }
 
@@ -827,7 +829,7 @@ export const createOverlayDataPlane = (
 
       if (
         isDirectPeer(origin) ||
-        router.isVirtualPeer(origin) ||
+        router.virtualTransports.has(origin) ||
         Boolean(descriptors.getDescriptor(origin)?.encPubKey)
       ) {
         if (router.ensureOriginVirtualPeer(origin, fromPeerId)) {
@@ -1009,11 +1011,12 @@ export const createOverlayDataPlane = (
     },
     broadcastInline,
     sendUnicast: (targetPeerId, frame) => {
-      const isChunkedAction =
-        frame.byteLength >= 2 &&
-        frame[0] === actionWireVersion &&
-        ((frame[1]! & 0xf) === 1 || (frame[1]! & 0xf) === 2)
-      sendUnicastInternal(targetPeerId, frame, isChunkedAction, false)
+      sendUnicastInternal(
+        targetPeerId,
+        frame,
+        classifyBulkPromotion(frame),
+        false
+      )
     },
     handleOverlayBinary,
     flushBufferedForOrigin,

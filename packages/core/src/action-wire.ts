@@ -1963,3 +1963,29 @@ export const inspectActionWireHeader = (
   }
   return {type}
 }
+
+// Coordinate direct-link promotion around bulk-transfer acceptance so an SDP
+// offer never races ahead of receiver onReceive admission, and rejected or
+// cancelled offers never mark a peer as required.
+export const classifyBulkPromotion = (
+  frame: Uint8Array,
+  isOffer?: boolean
+): 'reserve' | 'lease' | 'dial' | null => {
+  if (frame.byteLength < 2 || frame[0] !== actionWireVersion) {
+    return isOffer ? 'reserve' : null
+  }
+  const kind = frame[1]! & 15
+  if (kind === offerKind) {
+    return 'reserve'
+  }
+  if (kind === acceptedKind) {
+    return 'dial'
+  }
+  if (kind !== chunkKind) {
+    return null
+  }
+  return frame.byteLength >= chunkHeaderSize &&
+    viewOf(frame).getFloat64(controlHeaderSize) === 0
+    ? 'dial'
+    : 'lease'
+}

@@ -243,6 +243,8 @@ export type KernelRolesProvider = {
   >
 }
 
+export type ConnectionDirection = 'outbound' | 'inbound' | 'answer'
+
 export type KernelScaleProvider = {
   isDirectPeer: (peerId: string) => boolean
   isVirtualPeer: (peerId: string) => boolean
@@ -260,11 +262,9 @@ export type KernelScaleProvider = {
   ) => boolean | Promise<boolean>
   requireDirectPeer: (peerId: string) => void
   notePeerDiscovered: (peerId: string) => boolean
-  shouldConnectPeer: (
-    peerId: string,
-    direction: 'outbound' | 'inbound'
-  ) => boolean
+  shouldConnectPeer: (peerId: string, direction: ConnectionDirection) => boolean
   getTargetNeighbors: () => Set<string>
+  syncTargets: () => void
   setOnTargetsChanged: (cb: (targetPeerIds: string[]) => void) => void
   announceLeave: () => Promise<void>
   destroy: () => void
@@ -583,6 +583,6 @@ export type SignalContext = {
   ) => void
   shouldConnectPeer?: (
     peerId: string,
-    direction: 'outbound' | 'inbound'
+    direction: ConnectionDirection
   ) => boolean
 }

@@ -1010,60 +1010,61 @@ export const createDescriptorStore = (
     },
     flushPendingTopology,
     hasConvergedComponent: () => {
-      if (getDirectPeerCount() === 0) {
+      if (!getDirectPeerCount()) {
         return false
       }
       const selfId = getSelfId()
+      const visited = new Set<string>()
+      const enqueue = (id: string): boolean => {
+        if (
+          id === selfId ||
+          visited.has(id) ||
+          leftPeersSeq.has(id) ||
+          isPeerBanned(id)
+        ) {
+          return true
+        }
+        if (!remoteDescriptors.has(id)) {
+          return false
+        }
+        visited.add(id)
+        return true
+      }
       for (const dId of getDirectPeerIds()) {
         if (!remoteDescriptors.has(dId)) {
           return false
         }
+        visited.add(dId)
       }
-      if (localDescriptor) {
-        for (const nId of localDescriptor.neighbors) {
-          if (
-            nId !== selfId &&
-            !leftPeersSeq.has(nId) &&
-            !isPeerBanned(nId) &&
-            !remoteDescriptors.has(nId)
-          ) {
-            return false
-          }
-        }
+      if (localDescriptor && !localDescriptor.neighbors.every(enqueue)) {
+        return false
       }
-      for (const {descriptor: desc} of remoteDescriptors.values()) {
-        for (const nId of desc.neighbors) {
-          if (
-            nId !== selfId &&
-            !leftPeersSeq.has(nId) &&
-            !isPeerBanned(nId) &&
-            !remoteDescriptors.has(nId)
-          ) {
-            return false
-          }
+      // Walk only the component reachable from direct neighbors so stale,
+      // disconnected cached descriptors cannot block convergence.
+      for (const id of visited) {
+        if (!remoteDescriptors.get(id)!.descriptor.neighbors.every(enqueue)) {
+          return false
         }
       }
       return true
     },
     hasConvergedDirectMesh: () => {
-      if (getDirectPeerCount() === 0) {
+      if (!getDirectPeerCount()) {
         return false
       }
       const selfId = getSelfId()
       for (const dId of getDirectPeerIds()) {
         const desc = remoteDescriptors.get(dId)?.descriptor
-        if (!desc) {
+        if (
+          !desc?.neighbors.every(
+            nId =>
+              nId === selfId ||
+              isDirectPeer(nId) ||
+              leftPeersSeq.has(nId) ||
+              isPeerBanned(nId)
+          )
+        ) {
           return false
-        }
-        for (const nId of desc.neighbors) {
-          if (
-            nId !== selfId &&
-            !isDirectPeer(nId) &&
-            !leftPeersSeq.has(nId) &&
-            !isPeerBanned(nId)
-          ) {
-            return false
-          }
         }
       }
       return true

@@ -524,11 +524,8 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
           getSelfIdNow: () => resolvedSelfId,
           selfIdP,
           onPeerDiscovered: peerId => {
-            if (
-              bridge.canConnectPeer(peerId) &&
+            if (bridge.canConnectPeer(peerId)) {
               bridge.getScaleProvider()?.notePeerDiscovered(peerId)
-            ) {
-              syncOverlayNeighbors()
             }
           },
           shouldConnectPeer: (peerId, direction) =>
@@ -539,12 +536,8 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
       )
 
       syncOverlayNeighbors = () => {
-        const scaleProvider = bridge.getScaleProvider()
-        if (isRoomInactive() || isPassive || !scaleProvider) {
-          return
-        }
-        for (const targetId of scaleProvider.getTargetNeighbors()) {
-          dialPeer(targetId)
+        if (!isRoomInactive() && !isPassive) {
+          bridge.getScaleProvider()?.syncTargets()
         }
       }
 
@@ -899,13 +892,15 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
         }, noOp)
       }
 
-      bridge.setOnScaleTargetsChanged(targetIds => {
-        if (!isRoomInactive() && !isPassive) {
-          for (const targetId of targetIds) {
-            dialPeer(targetId)
+      if (!isPassive) {
+        bridge.setOnScaleTargetsChanged(targetIds => {
+          if (!isRoomInactive()) {
+            for (const targetId of targetIds) {
+              dialPeer(targetId)
+            }
           }
-        }
-      })
+        })
+      }
 
       getOrCreateAppMap(roomRegistry, appId).set(roomId, {
         phase: 'occupied',

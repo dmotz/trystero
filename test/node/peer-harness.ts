@@ -841,6 +841,7 @@ export const makeTestPluginSlot = <
                 notePeerDiscovered: () => false,
                 shouldConnectPeer: () => true,
                 getTargetNeighbors: () => new Set<string>(),
+                syncTargets: () => {},
                 setOnTargetsChanged: () => {},
                 announceLeave: async () => {},
                 destroy: () => {},

@@ -1193,9 +1193,20 @@ export const createSignalHandler = (
     if (!offerId) {
       return
     }
+    if (!peer) {
+      const existingState = peerStates.get(peerId)
+      if (
+        !existingState ||
+        existingState.outbound.phase !== 'advertising' ||
+        existingState.outbound.offerId !== offerId ||
+        existingState.outbound.peer.isDead
+      ) {
+        return
+      }
+    }
     if (
       shouldConnectPeer &&
-      !shouldConnectPeer(peerId, peer ? 'outbound' : 'inbound')
+      !shouldConnectPeer(peerId, peer ? 'outbound' : 'answer')
     ) {
       if (peer) {
         reclaimLeasedOffer(peer)

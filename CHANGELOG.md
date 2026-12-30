@@ -23,6 +23,12 @@
   configure `announceWarmupIntervalsMs`, and relays that suppress self-echoes
   now register their signal path eagerly on subscribe.
 
+### Fixes
+
+- 🕸️ **`scale()`** - refactored overlay routing with explicit state machines to
+  prevent joins from collapsing into a full mesh and fix in-flight answer,
+  direct-promotion, convergence, capacity re-admission, and ban-eviction races.
+
 ## [0.27.0](https://github.com/dmotz/trystero/releases/tag/0.27.0) - 2026-11-11
 
 ### Improvements

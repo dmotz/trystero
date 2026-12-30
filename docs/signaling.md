@@ -64,15 +64,15 @@ streams, self-certifying `peerId`/`userId` handshakes, and signed `makeState` /
 
 | Package                            | `joinRoom` | `+ roles()` | `+ scale()` | `+ roles() + scale()` |
 | ---------------------------------- | ---------: | ----------: | ----------: | --------------------: |
-| `@trystero-p2p/ws-relay`           |   ~41.5 KB |    ~46.7 KB |    ~54.0 KB |              ~59.2 KB |
-| `@trystero-p2p/torrent`            |   ~42.6 KB |    ~47.8 KB |    ~55.1 KB |              ~60.3 KB |
-| `@trystero-p2p/mqtt`               |   ~45.9 KB |    ~51.0 KB |    ~58.3 KB |              ~63.6 KB |
-| `trystero` / `@trystero-p2p/nostr` |   ~46.3 KB |    ~51.5 KB |    ~58.8 KB |              ~64.1 KB |
-| `@trystero-p2p/firebase`           |   ~81.6 KB |    ~86.8 KB |    ~94.1 KB |              ~99.2 KB |
-| `@trystero-p2p/supabase`           |   ~85.8 KB |    ~91.0 KB |    ~98.2 KB |             ~103.4 KB |
+| `@trystero-p2p/ws-relay`           |   ~41.4 KB |    ~46.4 KB |    ~54.7 KB |              ~59.8 KB |
+| `@trystero-p2p/torrent`            |   ~42.5 KB |    ~47.6 KB |    ~55.7 KB |              ~60.9 KB |
+| `@trystero-p2p/mqtt`               |   ~45.6 KB |    ~50.7 KB |    ~58.8 KB |              ~64.0 KB |
+| `trystero` / `@trystero-p2p/nostr` |   ~46.4 KB |    ~51.4 KB |    ~59.5 KB |              ~64.7 KB |
+| `@trystero-p2p/firebase`           |   ~81.3 KB |    ~86.5 KB |    ~94.7 KB |              ~99.8 KB |
+| `@trystero-p2p/supabase`           |   ~86.1 KB |    ~91.3 KB |    ~99.4 KB |             ~104.6 KB |
 
 With a bundler (Vite, Rollup, esbuild, webpack, Next.js), you only pay for
-[`roles()`](./roles.md) (~5.2 KB) or [`scale()`](./scaling.md) (~12.5 KB) when
+[`roles()`](./roles.md) (~5.1 KB) or [`scale()`](./scaling.md) (~13.3 KB) when
 you import them. Importing directly from a single-URL ESM CDN like `esm.run`
 loads the full package entry.
 

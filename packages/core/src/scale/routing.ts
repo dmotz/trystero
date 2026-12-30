@@ -1,5 +1,5 @@
 import {signRoomAuth} from '../crypto'
-import type {PeerHandle, Timeout} from '../internal-types'
+import type {ConnectionDirection, PeerHandle, Timeout} from '../internal-types'
 import type {PeerDataTransport} from '../peer-transport'
 import {isValidSignalPeerId} from '../signal-handler'
 import {createTokenBucketLimiter} from '../signed-record'
@@ -10,7 +10,6 @@ import {
   entries,
   fromEntries,
   keys,
-  noOp,
   peerDisconnectedErr,
   resetTimer,
   toJson,
@@ -29,40 +28,100 @@ import {
 
 const maxDiscoveredCandidates = 512
 const maxLocalRequiredPeers = 2_048
+const maxIsolatedFallbackMultiplier = 4
 // Safety net if a newcomer's initial ring targets in discoveredCandidates are dead/unreachable:
 // wait briefly before dialing non-target candidates so normal joins stay sparse instead of cliquing.
-const isolatedDialGraceMs = 1_500
+export const defaultIsolatedDialGraceMs = 1_500
+// Wait briefly for the initial gossip batch from a direct neighbor to converge
+// before dialing ring targets so newcomers don't dial intermediate partial rosters.
+export const defaultBootstrapSettleMs = 1_000
+// Window before an unanswered ring-target dial is marked stalled so the next
+// untried ring target can be dialed without head-of-line blocking.
+export const defaultRingDialWindowMs = 2_000
 export const defaultRequiredPeerIdleTtlMs = 60_000
 export const defaultQuarantineTtlMs = 30_000
 
-type VirtualPeerState =
-  | {readonly phase: 'none'}
-  | {readonly phase: 'routed-awaiting-descriptor'}
-  | {readonly phase: 'capacity-rejected'}
-  | {readonly phase: 'active'; readonly transport: PeerDataTransport}
+export type DirectRequireMode = 'reserve' | 'lease' | 'dial'
 
-type OverlayPeer = {
-  readonly state: VirtualPeerState
-  readonly hadRoute: boolean
-  readonly grace: Timeout | null
+type RouterLifecycle = 'active' | 'closed'
+
+// 'idle' | 'grace' | 'open' are isolated (0 direct peers);
+// 'settling' | 'partial' | 'converged' are connected (>= 1 direct peer).
+type BootstrapState =
+  | {readonly phase: 'idle'}
+  | {readonly phase: 'grace'; readonly timer: Timeout}
+  | {readonly phase: 'open'}
+  | {readonly phase: 'settling'; readonly timer: Timeout}
+  | {readonly phase: 'partial'}
+  | {readonly phase: 'converged'}
+
+type RoomSaltState =
+  | {readonly phase: 'plain'}
+  | {
+      readonly phase: 'deriving'
+      readonly token: symbol
+      readonly roomId: string
+    }
+  | {readonly phase: 'ready'; readonly roomId: string; readonly salt: string}
+  | {readonly phase: 'failed'; readonly roomId: string}
+
+type DirectRequirement =
+  | {readonly phase: 'reserved'; readonly expiresAt: number}
+  | {readonly phase: 'leased'; readonly expiresAt: number}
+  | {readonly phase: 'pinned'}
+
+type OverlayPeerState =
+  | {readonly phase: 'direct'}
+  | {readonly phase: 'awaiting'; readonly grace: Timeout | null}
+  | {readonly phase: 'rejected'; readonly grace: Timeout | null}
+  | {
+      readonly phase: 'active'
+      readonly transport: PeerDataTransport
+      readonly grace: Timeout | null
+    }
+
+type RingDialState =
+  | {readonly phase: 'dialing'; readonly timer: Timeout}
+  | {readonly phase: 'stalled'; readonly knownDeg: number}
+
+type TargetsCache = {
+  readonly version: number
+  readonly targets: Set<string>
+} | null
+
+type RecomputeState = 'idle' | 'running' | 'dirty'
+
+const startTimer = (ms: number, fn: () => void): Timeout => {
+  const timer = setTimeout(fn, ms)
+  unrefTimer(timer)
+  return timer
 }
 
-const idlePeer: OverlayPeer = {
-  state: {phase: 'none'},
-  hadRoute: false,
-  grace: null
+const replaceTimer = (prev: Timeout | null, next: Timeout | null): void => {
+  if (prev && prev !== next) {
+    resetTimer(prev)
+  }
 }
+
+const getPeerGrace = (
+  state: OverlayPeerState | null | undefined
+): Timeout | null => (state && state.phase !== 'direct' ? state.grace : null)
+
+const getBootstrapTimer = (state: BootstrapState): Timeout | null =>
+  state.phase === 'grace' || state.phase === 'settling' ? state.timer : null
 
 export type OverlayRouterDeps = {
   appId: string
   password: string
   maxDirectPeers: number
   unreachableGraceMs: number
-  requiredPeerIdleTtlMs: number
-  quarantineTtlMs: number
+  requiredPeerIdleTtlMs?: number | undefined
+  quarantineTtlMs?: number | undefined
+  bootstrapSettleMs?: number | undefined
   descriptors: DescriptorStore
   isDestroyed: () => boolean
   getSelfId: () => string
+  getLocalUserId?: (() => string | undefined) | undefined
   getRoomId: () => string
   getDirectPeer: (peerId: string) => PeerHandle | undefined
   isDirectPeer: (peerId: string) => boolean
@@ -86,15 +145,12 @@ export type OverlayRouter = {
   computeEffectiveTargets: () => Set<string>
   getTargetNeighbors: () => Set<string>
   setOnTargetsChanged: (cb: (targetPeerIds: string[]) => void) => void
-  scheduleTargetsNotification: () => void
-  requireDirectPeer: (peerId: string, dial?: boolean) => void
+  syncTargets: () => void
+  requireDirectPeer: (peerId: string, mode?: DirectRequireMode) => void
   setPeerMediaPinned: (peerId: string, pinned: boolean) => void
   acceptMediaConnectRequest: (fromPeerId: string) => boolean
   notePeerDiscovered: (peerId: string) => boolean
-  shouldConnectPeer: (
-    peerId: string,
-    direction: 'outbound' | 'inbound'
-  ) => boolean
+  shouldConnectPeer: (peerId: string, direction: ConnectionDirection) => boolean
   resolveHealthyNextHopId: (
     destPeerId: string,
     excludePeerIds?: string | ReadonlySet<string>
@@ -102,56 +158,50 @@ export type OverlayRouter = {
   getRoute: (peerId: string) => TopologyRoute | undefined
   getRoutesCopy: () => Record<string, TopologyRoute>
   getReachablePeerIds: () => string[]
-  isVirtualPeer: (peerId: string) => boolean
-  getVirtualPeerIds: () => IterableIterator<string>
-  getVirtualPeerCount: () => number
-  getVirtualTransport: (peerId: string) => PeerDataTransport | undefined
-  setVirtualTransport: (peerId: string, transport: PeerDataTransport) => void
+  virtualTransports: ReadonlyMap<string, PeerDataTransport>
   detachVirtualTransport: (
     peerId: string,
     transport?: PeerDataTransport
   ) => void
-  clearUnreachableTimer: (peerId: string) => void
-  clearCapacityRejected: (peerId?: string) => void
+  onDirectPeerAdded: (peerId: string) => void
+  onDirectPeerRemoved: (peerId: string) => void
   ensureOriginVirtualPeer: (origin: string, fromPeerId: string) => boolean
   recomputeTopologyAndRoutes: () => void
-  deactivateVirtualPeerNow: (peerId: string, reason: Error) => void
-  evictVirtualPeerNow: (peerId: string, reason: Error) => void
+  removeVirtualPeer: (peerId: string, reason: Error, purge?: boolean) => void
   quarantinePeer: (peerId: string) => void
   clearQuarantined: (peerId: string) => void
   isPeerQuarantined: (peerId: string) => boolean
-  purgeConnectionPolicyPeer: (peerId: string) => void
-  purgePeerRoutingState: (peerId: string) => void
-  refreshPasswordSalt: () => void
   resetForRoomIdChange: () => void
   destroy: () => void
 }
 
-export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
-  const {
-    appId,
-    password,
-    maxDirectPeers,
-    unreachableGraceMs,
-    requiredPeerIdleTtlMs,
-    quarantineTtlMs,
-    descriptors,
-    isDestroyed,
-    getSelfId,
-    getRoomId,
-    getDirectPeer,
-    isDirectPeer,
-    getDirectPeerIds,
-    getDirectPeerCount,
-    isPeerBanned,
-    createVirtualTransport,
-    onVirtualTransportDetached,
-    onVirtualPeerJoin,
-    onVirtualPeerLeave,
-    onVirtualPeerReady
-  } = deps
-
-  const peers = new Map<string, OverlayPeer>()
+export const createOverlayRouter = ({
+  appId,
+  password,
+  maxDirectPeers,
+  unreachableGraceMs,
+  requiredPeerIdleTtlMs = defaultRequiredPeerIdleTtlMs,
+  quarantineTtlMs = defaultQuarantineTtlMs,
+  bootstrapSettleMs = defaultBootstrapSettleMs,
+  descriptors,
+  isDestroyed,
+  getSelfId,
+  getLocalUserId,
+  getRoomId,
+  getDirectPeer,
+  isDirectPeer,
+  getDirectPeerIds,
+  getDirectPeerCount,
+  isPeerBanned,
+  createVirtualTransport,
+  onVirtualTransportDetached,
+  onVirtualPeerJoin,
+  onVirtualPeerLeave,
+  onVirtualPeerReady
+}: OverlayRouterDeps): OverlayRouter => {
+  const {getDescriptor, getKnownRoster, hasConvergedComponent} = descriptors
+  const maxBridgePeerDegree = maxDirectPeers * 2
+  const peers = new Map<string, OverlayPeerState>()
   const virtualTransportsView = new Map<string, PeerDataTransport>()
   const everConfirmedNeighbors = new Map<string, Set<string>>()
   const discoveredCandidates = createBoundedCache<string, true>(
@@ -160,74 +210,176 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
   const quarantinedPeers = createBoundedCache<string, number>(
     maxDiscoveredCandidates
   )
-  const directRequirements = new Map<string, number>()
+  const directRequirements = new Map<string, DirectRequirement>()
+  const ringDials = new Map<string, RingDialState>()
   const connectLimiter = createTokenBucketLimiter(0.5, 2, 512)
 
+  let lifecycle: RouterLifecycle = 'active'
+  let bootstrap: BootstrapState = {phase: 'idle'}
+  let saltState: RoomSaltState = {phase: 'plain'}
+  let targetsCache: TargetsCache = null
+  let recomputeState: RecomputeState = 'idle'
+  let notifyToken: symbol | null = null
+  let targetsChangedCallback: ((targetPeerIds: string[]) => void) | null = null
   let routes: Record<string, TopologyRoute> = {}
   let topologyVersion = 0
-  let hasCompletedInitialBootstrap = false
-  let firstDiscoveryAt = 0
-  let derivedSalt = ''
-  let saltToken = 0
-  let isRecomputing = false
 
-  let cachedTargetsVersion = -1
-  let cachedEffectiveTargets: Set<string> | null = null
-  let targetsChangedCallback: ((targetPeerIds: string[]) => void) | null = null
-  let targetsNotifyScheduled = false
+  const isClosed = (): boolean => lifecycle === 'closed' || isDestroyed()
 
-  const setPeer = (peerId: string, patch: Partial<OverlayPeer>): void => {
-    const prev = peers.get(peerId) ?? idlePeer
-    const next: OverlayPeer = {...prev, ...patch}
-    if (prev.grace && prev.grace !== next.grace) {
-      resetTimer(prev.grace)
+  const transitionPeer = (
+    peerId: string,
+    next: OverlayPeerState | null
+  ): void => {
+    replaceTimer(getPeerGrace(peers.get(peerId)), getPeerGrace(next))
+    if (next?.phase === 'active') {
+      virtualTransportsView.set(peerId, next.transport)
+    } else {
+      virtualTransportsView.delete(peerId)
     }
-    switch (next.state.phase) {
-      case 'active':
-        virtualTransportsView.set(peerId, next.state.transport)
-        break
-      case 'none':
-      case 'routed-awaiting-descriptor':
-      case 'capacity-rejected':
-        virtualTransportsView.delete(peerId)
-        break
-      default:
-        unreachable(next.state)
-    }
-    if (next.state.phase === 'none' && !next.hadRoute && !next.grace) {
+    if (next) {
+      peers.set(peerId, next)
+    } else {
       peers.delete(peerId)
-      return
     }
-    peers.set(peerId, next)
   }
 
-  const hasCapacityRejectedPeers = (): boolean => {
-    for (const rec of peers.values()) {
-      if (rec.state.phase === 'capacity-rejected') {
-        return true
+  const clearPeerGrace = (
+    peerId: string,
+    state: Exclude<OverlayPeerState, {phase: 'direct'}>
+  ): void => {
+    if (state.grace !== null) {
+      transitionPeer(peerId, {...state, grace: null})
+    }
+  }
+
+  const transitionBootstrap = (next: BootstrapState): void => {
+    const prev = bootstrap
+    replaceTimer(getBootstrapTimer(prev), getBootstrapTimer(next))
+    bootstrap = next
+    if ((prev.phase === 'converged') !== (next.phase === 'converged')) {
+      topologyVersion++
+    }
+  }
+
+  const transitionRingDial = (
+    peerId: string,
+    next: RingDialState | null
+  ): void => {
+    const prev = ringDials.get(peerId)
+    replaceTimer(
+      prev?.phase === 'dialing' ? prev.timer : null,
+      next?.phase === 'dialing' ? next.timer : null
+    )
+    if (next) {
+      ringDials.set(peerId, next)
+    } else {
+      ringDials.delete(peerId)
+    }
+  }
+
+  const clearRingDials = (stalledOnly = false): void => {
+    for (const [id, entry] of ringDials) {
+      if (!stalledOnly || entry.phase === 'stalled') {
+        transitionRingDial(id, null)
       }
     }
-    return false
   }
 
-  const isPeerCapacityRejected = (peerId: string): boolean =>
-    peers.get(peerId)?.state.phase === 'capacity-rejected'
+  const armBootstrap = (
+    phase: 'grace' | 'settling',
+    ms: number,
+    resolveNext: () => 'open' | 'partial' | 'converged'
+  ): void => {
+    const finish = (): void => transitionBootstrap({phase: resolveNext()})
+    if (ms <= 0) {
+      finish()
+      return
+    }
+    const timer = startTimer(ms, () => {
+      if (
+        !isClosed() &&
+        bootstrap.phase === phase &&
+        bootstrap.timer === timer
+      ) {
+        finish()
+        scheduleTargetsNotification()
+      }
+    })
+    transitionBootstrap({phase, timer})
+  }
+
+  const syncBootstrap = (): void => {
+    if (isClosed()) {
+      return
+    }
+    const {phase} = bootstrap
+    if (!getDirectPeerCount()) {
+      if (!discoveredCandidates.size) {
+        if (phase !== 'idle') {
+          transitionBootstrap({phase: 'idle'})
+        }
+      } else if (phase !== 'grace' && phase !== 'open') {
+        armBootstrap('grace', defaultIsolatedDialGraceMs, () => 'open')
+      }
+      return
+    }
+    if (phase === 'converged') {
+      return
+    }
+    if (hasConvergedComponent()) {
+      transitionBootstrap({phase: 'converged'})
+    } else if (phase !== 'settling' && phase !== 'partial') {
+      armBootstrap('settling', bootstrapSettleMs, () =>
+        hasConvergedComponent() ? 'converged' : 'partial'
+      )
+    }
+  }
 
   const getRoomSalt = (): string => {
     const roomId = getRoomId()
-    return derivedSalt
-      ? toJson([appId, roomId, derivedSalt])
-      : appId || roomId
-        ? toJson([appId, roomId])
-        : ''
+    if (saltState.phase === 'ready' && saltState.roomId === roomId) {
+      return toJson([appId, roomId, saltState.salt])
+    }
+    return appId || roomId ? toJson([appId, roomId]) : ''
   }
 
-  const isPeerQuarantined = (peerId: string): boolean => {
+  const refreshPasswordSalt = (): void => {
+    if (!password || isClosed()) {
+      saltState = {phase: 'plain'}
+      return
+    }
+    const token = Symbol()
+    const roomId = getRoomId()
+    saltState = {phase: 'deriving', token, roomId}
+    const settle = (salt?: string): void => {
+      if (
+        isClosed() ||
+        saltState.phase !== 'deriving' ||
+        saltState.token !== token ||
+        getRoomId() !== roomId
+      ) {
+        return
+      }
+      if (salt) {
+        saltState = {phase: 'ready', roomId, salt}
+        recomputeTopologyAndRoutes()
+      } else {
+        saltState = {phase: 'failed', roomId}
+        scheduleTargetsNotification()
+      }
+    }
+    void signRoomAuth(password, appId, roomId, '@topology', 0).then(
+      settle,
+      () => settle()
+    )
+  }
+
+  const isPeerQuarantined = (peerId: string, now = Date.now()): boolean => {
     const expiresAt = quarantinedPeers.get(peerId)
     if (expiresAt === undefined) {
       return false
     }
-    if (Date.now() > expiresAt) {
+    if (now > expiresAt) {
       quarantinedPeers.delete(peerId)
       topologyVersion++
       return false
@@ -235,15 +387,31 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     return true
   }
 
-  const quarantinePeer = (peerId: string): void => {
-    if (
-      quarantineTtlMs > 0 &&
-      isValidSignalPeerId(peerId) &&
-      peerId !== getSelfId()
-    ) {
-      quarantinedPeers.set(peerId, Date.now() + quarantineTtlMs)
-      topologyVersion++
+  const isValidRemotePeer = (peerId: string): boolean =>
+    !isClosed() && isValidSignalPeerId(peerId) && peerId !== getSelfId()
+
+  const isBlocked = (peerId: string): boolean =>
+    isPeerBanned(peerId) || isPeerQuarantined(peerId)
+
+  const isAllowedTargetPeer = (peerId: string): boolean =>
+    isValidRemotePeer(peerId) && !isBlocked(peerId)
+
+  const clearPeerPolicy = (peerId: string): void => {
+    directRequirements.delete(peerId)
+    discoveredCandidates.delete(peerId)
+    transitionRingDial(peerId, null)
+    topologyVersion++
+    if (!discoveredCandidates.size) {
+      syncBootstrap()
     }
+  }
+
+  const quarantinePeer = (peerId: string): void => {
+    if (quarantineTtlMs <= 0 || !isValidRemotePeer(peerId)) {
+      return
+    }
+    quarantinedPeers.set(peerId, Date.now() + quarantineTtlMs)
+    clearPeerPolicy(peerId)
   }
 
   const clearQuarantined = (peerId: string): void => {
@@ -252,43 +420,55 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     }
   }
 
-  const isAllowedTargetPeer = (peerId: string): boolean =>
-    !isDestroyed() &&
-    isValidSignalPeerId(peerId) &&
-    peerId !== getSelfId() &&
-    !isPeerBanned(peerId) &&
-    !isPeerQuarantined(peerId)
+  const getLiveRequirement = (
+    peerId: string,
+    now: number
+  ): DirectRequirement | undefined => {
+    const req = directRequirements.get(peerId)
+    if (req && req.phase !== 'pinned' && now > req.expiresAt) {
+      directRequirements.delete(peerId)
+      if (req.phase === 'leased') {
+        topologyVersion++
+      }
+      return undefined
+    }
+    return req
+  }
 
-  const pruneExpiredRequiredPeers = (now: number = Date.now()): void => {
-    let changed = false
-    for (const [peerId, expiresAt] of directRequirements.entries()) {
-      if (now > expiresAt) {
-        directRequirements.delete(peerId)
-        changed = true
+  const pruneExpiredRequiredPeers = (now: number): void => {
+    for (const id of directRequirements.keys()) {
+      getLiveRequirement(id, now)
+    }
+  }
+
+  const setRequirement = (peerId: string, req: DirectRequirement): void => {
+    directRequirements.delete(peerId)
+    directRequirements.set(peerId, req)
+  }
+
+  const isRequiredForDirection = (
+    peerId: string,
+    direction: ConnectionDirection
+  ): boolean => {
+    const req = getLiveRequirement(peerId, Date.now())
+    return Boolean(
+      req && (req.phase !== 'reserved' || direction !== 'outbound')
+    )
+  }
+
+  const getActiveRequiredPeers = (now = Date.now()): Set<string> => {
+    const out = new Set<string>()
+    for (const id of directRequirements.keys()) {
+      const req = getLiveRequirement(id, now)
+      if (req && req.phase !== 'reserved' && isAllowedTargetPeer(id)) {
+        out.add(id)
       }
     }
-    if (changed) {
-      topologyVersion++
-    }
+    return out
   }
 
-  const isRequiredDirectPeer = (peerId: string): boolean => {
-    const expiresAt = directRequirements.get(peerId)
-    if (expiresAt === undefined) {
-      return false
-    }
-    if (Date.now() > expiresAt) {
-      directRequirements.delete(peerId)
-      topologyVersion++
-      return false
-    }
-    return true
-  }
-
-  const getActiveRequiredPeers = (): Set<string> => {
-    pruneExpiredRequiredPeers()
-    return new Set<string>(directRequirements.keys())
-  }
+  const getMissingRequired = (required: Set<string>): string[] =>
+    [...required].filter(id => !isDirectPeer(id))
 
   const capRoster = (base: Set<string>): Set<string> => {
     if (base.size <= maxDirectPeers + 1) {
@@ -299,7 +479,8 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     const byUser = new Map<string, string[]>()
     for (const id of base) {
       const uid =
-        id !== selfId ? descriptors.getDescriptor(id)?.userId : undefined
+        (id === selfId ? getLocalUserId?.() : undefined) ??
+        getDescriptor(id)?.userId
       if (uid) {
         const list = byUser.get(uid) ?? []
         list.push(id)
@@ -310,13 +491,17 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
       return base
     }
     const filtered = new Set(base)
-    for (const peers of byUser.values()) {
+    for (const userPeers of byUser.values()) {
+      // Include self in the grouping and use a peer-independent threshold so
+      // every retained peer computes the exact same symmetric capped roster.
       if (
-        peers.length > maxSlots &&
-        base.size - 1 - peers.length >= maxDirectPeers
+        userPeers.length > maxSlots &&
+        base.size - userPeers.length > maxDirectPeers
       ) {
-        for (const id of [...peers].sort().slice(maxSlots)) {
-          filtered.delete(id)
+        for (const id of userPeers.sort().slice(maxSlots)) {
+          if (id !== selfId) {
+            filtered.delete(id)
+          }
         }
       }
     }
@@ -324,111 +509,248 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
   }
 
   const computeEffectiveTargets = (): Set<string> => {
-    pruneExpiredRequiredPeers()
-    if (!hasCompletedInitialBootstrap && descriptors.hasConvergedComponent()) {
-      hasCompletedInitialBootstrap = true
-      topologyVersion++
+    const now = Date.now()
+    pruneExpiredRequiredPeers(now)
+    if (quarantinedPeers.size) {
+      for (const id of quarantinedPeers.keys()) {
+        isPeerQuarantined(id, now)
+      }
     }
+    syncBootstrap()
     const selfId = getSelfId()
     if (!selfId) {
-      return getActiveRequiredPeers()
+      return getActiveRequiredPeers(now)
     }
-    if (cachedEffectiveTargets && cachedTargetsVersion === topologyVersion) {
-      return cachedEffectiveTargets
+    if (targetsCache?.version === topologyVersion) {
+      return targetsCache.targets
     }
-    const knownRoster = descriptors.getKnownRoster()
-    const rawRoster = hasCompletedInitialBootstrap
-      ? knownRoster
-      : new Set<string>([...knownRoster, ...discoveredCandidates.keys()])
+    const knownRoster = getKnownRoster()
+    const includeDiscovered = bootstrap.phase !== 'converged'
+    const rawRoster =
+      includeDiscovered || quarantinedPeers.size
+        ? new Set(
+            [
+              ...knownRoster,
+              ...(includeDiscovered ? discoveredCandidates.keys() : [])
+            ].filter(
+              id =>
+                id === selfId ||
+                (!isPeerBanned(id) && !quarantinedPeers.has(id))
+            )
+          )
+        : knownRoster
     const targets = computeTargetNeighbors(
       selfId,
       capRoster(rawRoster),
       maxDirectPeers,
       getRoomSalt()
     )
-    for (const reqId of getActiveRequiredPeers()) {
+    for (const reqId of getActiveRequiredPeers(now)) {
       targets.add(reqId)
     }
-    cachedEffectiveTargets = targets
-    cachedTargetsVersion = topologyVersion
+    targetsCache = {version: topologyVersion, targets}
     return targets
   }
 
-  const scheduleTargetsNotification = (): void => {
-    if (targetsNotifyScheduled || isDestroyed() || !targetsChangedCallback) {
+  const getKnownDegree = (peerId: string): number =>
+    getDescriptor(peerId)?.neighbors.length ?? 0
+
+  // Prefer ring targets likely to accept immediately, preserving ring order
+  // within each tier and still retaining lower tiers in case descriptors are stale.
+  const getDialPriorityTier = (peerId: string, selfId: string): 0 | 1 | 2 => {
+    const deg = getKnownDegree(peerId)
+    return deg >= maxBridgePeerDegree
+      ? 2
+      : selfId && peerId < selfId && routes[peerId] && deg >= maxDirectPeers
+        ? 1
+        : 0
+  }
+
+  const selectDialTargets = (): string[] => {
+    syncBootstrap()
+    const required = getActiveRequiredPeers()
+    const out = getMissingRequired(required)
+
+    const directCount = getDirectPeerCount()
+    if (
+      directCount >= maxDirectPeers ||
+      saltState.phase === 'deriving' ||
+      bootstrap.phase === 'settling'
+    ) {
+      return out
+    }
+
+    const candidates = new Set<string>()
+    const addCandidate = (id: string): boolean => {
+      if (
+        candidates.has(id) ||
+        isDirectPeer(id) ||
+        required.has(id) ||
+        !isAllowedTargetPeer(id)
+      ) {
+        return false
+      }
+      candidates.add(id)
+      return true
+    }
+    for (const id of computeEffectiveTargets()) {
+      addCandidate(id)
+    }
+    if (bootstrap.phase === 'open') {
+      let added = 0
+      for (const id of discoveredCandidates.keys()) {
+        if (
+          addCandidate(id) &&
+          ++added >= maxDirectPeers * maxIsolatedFallbackMultiplier
+        ) {
+          break
+        }
+      }
+    }
+
+    let inFlight = 0
+    for (const [id, entry] of ringDials) {
+      if (isDirectPeer(id) || !isAllowedTargetPeer(id)) {
+        transitionRingDial(id, null)
+      } else if (entry.phase === 'dialing') {
+        inFlight++
+      } else if (!candidates.has(id) || getKnownDegree(id) < entry.knownDeg) {
+        transitionRingDial(id, null)
+      }
+    }
+
+    const slots = maxDirectPeers - directCount - inFlight
+    if (slots <= 0) {
+      return out
+    }
+
+    const selfId = getSelfId()
+    const untried = [...candidates]
+      .filter(id => !ringDials.has(id))
+      .sort(
+        (a, b) =>
+          getDialPriorityTier(a, selfId) - getDialPriorityTier(b, selfId)
+      )
+
+    for (const id of untried.slice(0, slots)) {
+      const timer = startTimer(defaultRingDialWindowMs, () => {
+        const cur = ringDials.get(id)
+        if (!isClosed() && cur?.phase === 'dialing' && cur.timer === timer) {
+          transitionRingDial(id, {
+            phase: 'stalled',
+            knownDeg: getKnownDegree(id)
+          })
+          scheduleTargetsNotification()
+        }
+      })
+      transitionRingDial(id, {phase: 'dialing', timer})
+      out.push(id)
+    }
+    return out
+  }
+
+  function scheduleTargetsNotification(): void {
+    if (notifyToken || isClosed() || !targetsChangedCallback) {
       return
     }
-    targetsNotifyScheduled = true
+    const token = (notifyToken = Symbol())
     queueMicrotask(() => {
-      targetsNotifyScheduled = false
-      if (isDestroyed() || !targetsChangedCallback) {
+      if (notifyToken !== token) {
         return
       }
-      const candidates =
-        getDirectPeerCount() >= maxDirectPeers
-          ? getActiveRequiredPeers()
-          : computeEffectiveTargets()
-      const missing = [...candidates].filter(id => !isDirectPeer(id))
-      if (missing.length > 0) {
-        targetsChangedCallback(missing)
+      notifyToken = null
+      if (!isClosed() && targetsChangedCallback) {
+        const missing = selectDialTargets()
+        if (missing.length) {
+          targetsChangedCallback(missing)
+        }
       }
     })
   }
 
-  const requireDirectPeer = (peerId: string, dial = true): void => {
+  const recordDiscovered = (peerId: string): boolean => {
+    if (getKnownRoster().has(peerId) || discoveredCandidates.has(peerId)) {
+      return false
+    }
+    discoveredCandidates.set(peerId, true)
+    if (bootstrap.phase !== 'converged') {
+      topologyVersion++
+    }
+    syncBootstrap()
+    return true
+  }
+
+  const evictRequirementSlotIfFull = (): void => {
+    if (directRequirements.size < maxLocalRequiredPeers) {
+      return
+    }
+    let oldestLeased: string | undefined
+    for (const [candidate, req] of directRequirements) {
+      if (req.phase === 'reserved') {
+        directRequirements.delete(candidate)
+        return
+      }
+      if (req.phase === 'leased') {
+        oldestLeased ??= candidate
+      }
+    }
+    if (oldestLeased !== undefined) {
+      directRequirements.delete(oldestLeased)
+      topologyVersion++
+    }
+  }
+
+  // 'reserve' admits inbound/answer while awaiting remote approval (e.g.
+  // pending bulk offer or mctrl ack) without triggering premature outbound
+  // dials on warmup announcements or unrelated topology notifications.
+  const requireDirectPeer = (
+    peerId: string,
+    mode: DirectRequireMode = 'dial'
+  ): void => {
     if (!isAllowedTargetPeer(peerId)) {
       return
     }
     const now = Date.now()
     pruneExpiredRequiredPeers(now)
     const existing = directRequirements.get(peerId)
-    if (existing === Infinity) {
-      if (dial && !isDirectPeer(peerId)) {
-        targetsChangedCallback?.([peerId])
-      }
-      return
-    }
+    const isReserve = mode === 'reserve'
     if (
-      existing === undefined &&
-      directRequirements.size >= maxLocalRequiredPeers
+      existing?.phase !== 'pinned' &&
+      !(isReserve && existing?.phase === 'leased')
     ) {
-      for (const [candidate, exp] of directRequirements.entries()) {
-        if (exp < Infinity) {
-          directRequirements.delete(candidate)
-          break
-        }
+      if (!existing) {
+        evictRequirementSlotIfFull()
+      }
+      setRequirement(peerId, {
+        phase: isReserve ? 'reserved' : 'leased',
+        expiresAt: now + requiredPeerIdleTtlMs
+      })
+      if (!isReserve && existing?.phase !== 'leased') {
+        topologyVersion++
       }
     }
-    if (existing !== undefined) {
-      directRequirements.delete(peerId)
-    }
-    directRequirements.set(peerId, now + requiredPeerIdleTtlMs)
-    if (existing === undefined) {
-      topologyVersion++
-    }
-    if (dial && !isDirectPeer(peerId)) {
+    if (mode === 'dial' && !isDirectPeer(peerId)) {
       targetsChangedCallback?.([peerId])
     }
   }
 
   const setPeerMediaPinned = (peerId: string, pinned: boolean): void => {
-    if (!isValidSignalPeerId(peerId) || peerId === getSelfId()) {
+    if (!isValidRemotePeer(peerId)) {
       return
     }
-    const existing = directRequirements.get(peerId)
-    if (pinned) {
-      if (!isAllowedTargetPeer(peerId)) {
-        return
-      }
-      if (existing !== Infinity) {
-        directRequirements.set(peerId, Infinity)
-        topologyVersion++
-      }
-    } else if (existing === Infinity) {
-      directRequirements.delete(peerId)
-      directRequirements.set(peerId, Date.now() + requiredPeerIdleTtlMs)
-      topologyVersion++
+    const now = Date.now()
+    pruneExpiredRequiredPeers(now)
+    const wasPinned = directRequirements.get(peerId)?.phase === 'pinned'
+    if (pinned === wasPinned || (pinned && isBlocked(peerId))) {
+      return
     }
+    setRequirement(
+      peerId,
+      pinned
+        ? {phase: 'pinned'}
+        : {phase: 'leased', expiresAt: now + requiredPeerIdleTtlMs}
+    )
+    topologyVersion++
   }
 
   const acceptMediaConnectRequest = (fromPeerId: string): boolean => {
@@ -439,7 +761,7 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
       return true
     }
     if (
-      !descriptors.getKnownRoster().has(fromPeerId) &&
+      !getKnownRoster().has(fromPeerId) &&
       !descriptors.hasDescriptor(fromPeerId)
     ) {
       return false
@@ -447,346 +769,354 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     const activeRequired = getActiveRequiredPeers()
     if (
       !activeRequired.has(fromPeerId) &&
-      getDirectPeerCount() + activeRequired.size >= maxDirectPeers * 3
+      getDirectPeerCount() + getMissingRequired(activeRequired).length >=
+        maxDirectPeers * 3
     ) {
       return false
     }
-    const userId = descriptors.getDescriptor(fromPeerId)?.userId
-    if (!connectLimiter.consume(userId ?? fromPeerId)) {
+    if (
+      !connectLimiter.consume(getDescriptor(fromPeerId)?.userId ?? fromPeerId)
+    ) {
       return false
     }
-    requireDirectPeer(fromPeerId, true)
+    requireDirectPeer(fromPeerId, 'dial')
     return true
   }
 
-  const clearUnreachableTimer = (peerId: string): void => {
-    if (peers.get(peerId)?.grace) {
-      setPeer(peerId, {grace: null})
-    }
-  }
-
-  const clearCapacityRejected = (peerId?: string): void => {
-    const clearOne = (id: string, rec: OverlayPeer | undefined): void => {
-      if (rec?.state.phase === 'capacity-rejected') {
-        setPeer(id, {
-          state: rec.hadRoute
-            ? {phase: 'routed-awaiting-descriptor'}
-            : {phase: 'none'},
-          grace: null
-        })
+  const clearCapacityRejected = (): boolean => {
+    let cleared = false
+    for (const [id, rec] of peers) {
+      if (rec.phase === 'rejected') {
+        cleared = true
+        transitionPeer(id, routes[id] ? {phase: 'awaiting', grace: null} : null)
       }
     }
-    if (peerId === undefined) {
-      for (const [id, rec] of Array.from(peers.entries())) {
-        clearOne(id, rec)
+    return cleared
+  }
+
+  const detachVirtualTransport = (
+    peerId: string,
+    transport?: PeerDataTransport
+  ): void => {
+    const curTransport = virtualTransportsView.get(peerId)
+    if (!curTransport) {
+      if (transport) {
+        onVirtualTransportDetached?.(peerId, transport)
       }
       return
     }
-    clearOne(peerId, peers.get(peerId))
+    if (transport && curTransport !== transport) {
+      return
+    }
+    transitionPeer(peerId, isDirectPeer(peerId) ? {phase: 'direct'} : null)
+    onVirtualTransportDetached?.(peerId, curTransport)
   }
 
-  const purgeConnectionPolicyPeer = (peerId: string): void => {
-    directRequirements.delete(peerId)
-    discoveredCandidates.delete(peerId)
-    topologyVersion++
+  const promoteToDirect = (peerId: string): void => {
+    if (peers.get(peerId)?.phase === 'direct') {
+      return
+    }
+    const prevTransport = virtualTransportsView.get(peerId)
+    transitionPeer(peerId, {phase: 'direct'})
+    if (prevTransport) {
+      onVirtualTransportDetached?.(peerId, prevTransport)
+    }
   }
 
   const purgePeerRoutingState = (peerId: string): void => {
-    purgeConnectionPolicyPeer(peerId)
-    setPeer(peerId, idlePeer)
+    clearPeerPolicy(peerId)
+    const prevTransport = virtualTransportsView.get(peerId)
+    transitionPeer(peerId, null)
     everConfirmedNeighbors.delete(peerId)
     for (const set of everConfirmedNeighbors.values()) {
       set.delete(peerId)
     }
-    topologyVersion++
+    prevTransport?.close?.()
   }
 
-  const closeVirtualTransport = (
-    peerId: string
-  ): {closed: boolean; hadCapacityRejected: boolean} => {
-    const existing = virtualTransportsView.get(peerId)
-    if (!existing) {
-      return {closed: false, hadCapacityRejected: false}
+  const removeVirtualPeer = (
+    peerId: string,
+    reason: Error,
+    purge = false
+  ): void => {
+    const transport = virtualTransportsView.get(peerId)
+    transitionPeer(peerId, null)
+    const hadRejected = transport ? clearCapacityRejected() : false
+    transport?.close?.()
+    if (purge) {
+      descriptors.purgePeer(peerId)
+      purgePeerRoutingState(peerId)
     }
-    const hadCapacityRejected = hasCapacityRejectedPeers()
-    clearCapacityRejected()
-    setPeer(peerId, {state: {phase: 'none'}, grace: null})
-    existing.close?.()
-    return {closed: true, hadCapacityRejected}
-  }
-
-  const deactivateVirtualPeerNow = (peerId: string, reason: Error): void => {
-    const {closed, hadCapacityRejected} = closeVirtualTransport(peerId)
-    setPeer(peerId, idlePeer)
-    if (!closed) {
-      return
-    }
-    onVirtualPeerLeave(peerId, reason)
-    if (hadCapacityRejected && !isRecomputing && !isDestroyed()) {
-      recomputeTopologyAndRoutes()
-    }
-  }
-
-  const evictVirtualPeerNow = (peerId: string, reason: Error): void => {
-    const {closed, hadCapacityRejected} = closeVirtualTransport(peerId)
-    descriptors.purgePeer(peerId)
-    purgePeerRoutingState(peerId)
-    if (closed) {
+    if (transport) {
       onVirtualPeerLeave(peerId, reason)
-      if (hadCapacityRejected && !isRecomputing && !isDestroyed()) {
+      if (hadRejected && !isClosed()) {
         recomputeTopologyAndRoutes()
       }
     }
   }
 
-  const resolveHealthyNextHopId = (
-    destPeerId: string,
-    excludePeerIds?: string | ReadonlySet<string>
-  ): string | undefined => {
-    if (
-      !isExcludedPeer(destPeerId, excludePeerIds) &&
-      isPeerUsable(getDirectPeer(destPeerId))
-    ) {
-      return destPeerId
-    }
-    const route = routes[destPeerId]
-    if (
-      route &&
-      !isExcludedPeer(route.nextHop, excludePeerIds) &&
-      isPeerUsable(getDirectPeer(route.nextHop))
-    ) {
-      return route.nextHop
-    }
-    const usableDirects: string[] = []
-    for (const id of getDirectPeerIds()) {
-      if (
-        !isExcludedPeer(id, excludePeerIds) &&
-        isPeerUsable(getDirectPeer(id))
-      ) {
-        usableDirects.push(id)
-      }
-    }
-    if (!usableDirects.length) {
-      return undefined
-    }
-    const adjacency = descriptors.getAdjacency()
-    const maxHops = currentMaxHops()
-    const alt = computeShortestPathRoutes(
-      getSelfId(),
-      adjacency,
-      usableDirects,
-      maxHops,
-      excludePeerIds
-    )[destPeerId]
-    if (alt) {
-      return alt.nextHop
-    }
-    if (excludePeerIds !== undefined) {
-      return computeShortestPathRoutes(
-        getSelfId(),
-        adjacency,
-        usableDirects,
-        maxHops,
-        excludePeerIds,
-        true
-      )[destPeerId]?.nextHop
-    }
-    return undefined
+  const onDirectPeerAdded = (peerId: string): void => {
+    transitionRingDial(peerId, null)
+    promoteToDirect(peerId)
+    recomputeTopologyAndRoutes()
   }
 
-  const admitVirtualPeer = (peerId: string): boolean => {
-    const vTransport = createVirtualTransport(peerId)
-    if (onVirtualPeerJoin(peerId, vTransport) === false) {
-      vTransport.close?.()
-      setPeer(peerId, {state: {phase: 'capacity-rejected'}, grace: null})
-      return false
-    }
-    setPeer(peerId, {
-      state: {phase: 'active', transport: vTransport},
-      grace: null
-    })
-    return true
-  }
-
-  const ensureOriginVirtualPeer = (
-    origin: string,
-    fromPeerId: string
-  ): boolean => {
-    if (isDirectPeer(origin)) {
-      return true
-    }
-    if (virtualTransportsView.has(origin)) {
-      if (!routes[origin]) {
-        routes[origin] = {nextHop: fromPeerId, hops: 2}
-      }
-      setPeer(origin, {hadRoute: true, grace: null})
-      return true
-    }
-    if (
-      isPeerCapacityRejected(origin) ||
-      isPeerBanned(origin) ||
-      isPeerQuarantined(origin)
-    ) {
-      return false
-    }
-    descriptors.addKnownPeer(origin)
-    topologyVersion++
-    if (!routes[origin]) {
-      routes[origin] = {nextHop: fromPeerId, hops: 2}
-    }
-    setPeer(origin, {hadRoute: true, grace: null})
-    return admitVirtualPeer(origin)
+  const onDirectPeerRemoved = (peerId: string): void => {
+    descriptors.purgePeer(peerId)
+    clearCapacityRejected()
+    clearRingDials(true)
+    purgePeerRoutingState(peerId)
+    recomputeTopologyAndRoutes()
   }
 
   const currentMaxHops = (): number =>
     deriveMaxHops(
       Math.max(
-        descriptors.getKnownRoster().size,
+        getKnownRoster().size,
         descriptors.getDescriptorCount(),
         getDirectPeerCount() + 1
       ),
       maxDirectPeers
     )
 
-  const addMapSet = (
-    m: Map<string, Set<string>>,
-    k: string,
-    v: string
-  ): void => {
-    let s = m.get(k)
-    if (!s) {
-      s = new Set()
-      m.set(k, s)
+  const resolveHealthyNextHopId = (
+    destPeerId: string,
+    excludePeerIds?: string | ReadonlySet<string>
+  ): string | undefined => {
+    const isUsable = (id: string): boolean =>
+      !isExcludedPeer(id, excludePeerIds) && isPeerUsable(getDirectPeer(id))
+    if (isUsable(destPeerId)) {
+      return destPeerId
     }
-    s.add(v)
-  }
-
-  const recomputeTopologyAndRoutes = (): void => {
-    if (isDestroyed()) {
-      return
+    const nextHop = routes[destPeerId]?.nextHop
+    if (nextHop && isUsable(nextHop)) {
+      return nextHop
     }
-    const prevRecomputing = isRecomputing
-    isRecomputing = true
-    try {
-      const selfId = getSelfId()
-      topologyVersion++
-      descriptors.setLocalAdjacency(getDirectPeerIds())
-      if (
-        !hasCompletedInitialBootstrap &&
-        descriptors.hasConvergedComponent()
-      ) {
-        hasCompletedInitialBootstrap = true
-      }
-      const adjacency = descriptors.getAdjacency()
-
-      for (const [u, uNeighbors] of adjacency.entries()) {
-        for (const v of uNeighbors) {
-          if (adjacency.get(v)?.has(u)) {
-            addMapSet(everConfirmedNeighbors, u, v)
-          }
-        }
-      }
-
-      routes = computeShortestPathRoutes(
+    const usableDirects = [...getDirectPeerIds()].filter(isUsable)
+    if (!usableDirects.length) {
+      return undefined
+    }
+    const selfId = getSelfId()
+    const adjacency = descriptors.getAdjacency()
+    const maxHops = currentMaxHops()
+    const find = (allowRelaxed?: boolean): string | undefined =>
+      computeShortestPathRoutes(
         selfId,
         adjacency,
-        getDirectPeerIds(),
-        currentMaxHops()
-      )
+        usableDirects,
+        maxHops,
+        excludePeerIds,
+        allowRelaxed
+      )[destPeerId]?.nextHop
+    return find() ?? (excludePeerIds !== undefined ? find(true) : undefined)
+  }
 
-      for (const peerId of keys(routes)) {
-        if (peerId === selfId || isPeerQuarantined(peerId)) {
-          continue
-        }
-        if (isDirectPeer(peerId)) {
-          setPeer(peerId, {state: {phase: 'none'}, hadRoute: true, grace: null})
-          continue
-        }
-        setPeer(peerId, {hadRoute: true, grace: null})
-        const curState = peers.get(peerId)?.state
-        if (curState?.phase === 'capacity-rejected') {
-          continue
-        }
-        if (!descriptors.hasDescriptor(peerId)) {
-          if (curState?.phase !== 'active') {
-            setPeer(peerId, {state: {phase: 'routed-awaiting-descriptor'}})
-          }
-          continue
-        }
-        if (curState?.phase !== 'active' && !admitVirtualPeer(peerId)) {
-          continue
-        }
-        if (descriptors.getDescriptor(peerId)?.encPubKey) {
-          onVirtualPeerReady?.(peerId)
-        }
+  const admitVirtualPeer = (peerId: string): boolean => {
+    const vTransport = createVirtualTransport(peerId)
+    transitionPeer(peerId, {
+      phase: 'active',
+      transport: vTransport,
+      grace: null
+    })
+    const accepted = onVirtualPeerJoin(peerId, vTransport)
+    const cur = peers.get(peerId)
+    const stillSame = cur?.phase === 'active' && cur.transport === vTransport
+    if (accepted === false) {
+      // onVirtualPeerJoin may close vTransport (detaching it to undefined) before returning false.
+      if (
+        !isClosed() &&
+        !isDirectPeer(peerId) &&
+        !isBlocked(peerId) &&
+        (stillSame || !cur)
+      ) {
+        transitionPeer(peerId, {phase: 'rejected', grace: null})
+      } else if (stillSame) {
+        transitionPeer(peerId, null)
       }
-
-      for (const peerId of Array.from(peers.keys())) {
-        if (peerId === selfId || isDirectPeer(peerId) || routes[peerId]) {
-          continue
-        }
-        const cur = peers.get(peerId)
-        if (!cur) {
-          continue
-        }
-
-        const desc = descriptors.getDescriptor(peerId)
-        const confirmedSet = everConfirmedNeighbors.get(peerId)
-        let anyConfirmedNeighborDropped = false
-        const allKnownNeighborsDropped = Boolean(
-          desc &&
-          desc.neighbors.length > 0 &&
-          confirmedSet &&
-          confirmedSet.size > 0 &&
-          desc.neighbors.every(n => {
-            if (!confirmedSet.has(n)) {
-              return false
-            }
-            if (n === selfId) {
-              if (!isDirectPeer(peerId)) {
-                anyConfirmedNeighborDropped = true
-                return true
-              }
-              return false
-            }
-            const nDesc = descriptors.getDescriptor(n)
-            if (nDesc && !nDesc.neighbors.includes(peerId)) {
-              anyConfirmedNeighborDropped = true
-              return true
-            }
-            return !isDirectPeer(n) && !routes[n]
-          }) &&
-          anyConfirmedNeighborDropped
-        )
-
-        if (allKnownNeighborsDropped) {
-          if (desc) {
-            descriptors.markLeft(peerId, desc.seq)
-          }
-          evictVirtualPeerNow(peerId, peerDisconnectedErr)
-        } else if (!cur.grace) {
-          const timer = setTimeout(() => {
-            if (peers.get(peerId)?.grace === timer) {
-              setPeer(peerId, {grace: null})
-            }
-            if (!isDestroyed() && !isDirectPeer(peerId) && !routes[peerId]) {
-              deactivateVirtualPeerNow(peerId, peerDisconnectedErr)
-            }
-          }, unreachableGraceMs)
-          unrefTimer(timer)
-          setPeer(peerId, {grace: timer})
-        }
+      if (stillSame) {
+        vTransport.close?.()
       }
+      return false
+    }
+    return stillSame || isDirectPeer(peerId)
+  }
 
-      if (targetsChangedCallback) {
-        scheduleTargetsNotification()
+  const ensureOriginVirtualPeer = (
+    origin: string,
+    fromPeerId: string
+  ): boolean => {
+    if (!isAllowedTargetPeer(origin)) {
+      return false
+    }
+    if (isDirectPeer(origin)) {
+      return true
+    }
+    const cur = peers.get(origin)
+    if (cur?.phase === 'rejected') {
+      return false
+    }
+    routes[origin] ??= {nextHop: fromPeerId, hops: 2}
+    if (cur?.phase === 'active') {
+      clearPeerGrace(origin, cur)
+      return true
+    }
+    descriptors.addKnownPeer(origin)
+    topologyVersion++
+    return admitVirtualPeer(origin)
+  }
+
+  const haveAllConfirmedNeighborsDropped = (
+    peerId: string,
+    selfId: string
+  ): boolean => {
+    const desc = getDescriptor(peerId)
+    const confirmedSet = everConfirmedNeighbors.get(peerId)
+    if (!desc?.neighbors.length || !confirmedSet?.size) {
+      return false
+    }
+    let anyDropped = false
+    const allDropped = desc.neighbors.every(n => {
+      if (!confirmedSet.has(n)) {
+        return false
       }
-    } finally {
-      isRecomputing = prevRecomputing
+      if (n === selfId) {
+        if (!isDirectPeer(peerId)) {
+          anyDropped = true
+          return true
+        }
+        return false
+      }
+      const nDesc = getDescriptor(n)
+      if (nDesc && !nDesc.neighbors.includes(peerId)) {
+        anyDropped = true
+        return true
+      }
+      return !isDirectPeer(n) && !routes[n]
+    })
+    return allDropped && anyDropped
+  }
+
+  const notifyVirtualReady = (peerId: string): void => {
+    if (getDescriptor(peerId)?.encPubKey) {
+      onVirtualPeerReady?.(peerId)
     }
   }
 
-  const maxBridgePeerDegree = maxDirectPeers * 2
+  const runRecomputePass = (): void => {
+    const selfId = getSelfId()
+    topologyVersion++
+    descriptors.setLocalAdjacency(getDirectPeerIds())
+    syncBootstrap()
+    const adjacency = descriptors.getAdjacency()
+
+    for (const [u, uNeighbors] of adjacency) {
+      for (const v of uNeighbors) {
+        if (adjacency.get(v)?.has(u)) {
+          const set = everConfirmedNeighbors.get(u) ?? new Set<string>()
+          set.add(v)
+          everConfirmedNeighbors.set(u, set)
+        }
+      }
+    }
+
+    routes = computeShortestPathRoutes(
+      selfId,
+      adjacency,
+      getDirectPeerIds(),
+      currentMaxHops()
+    )
+
+    for (const peerId of keys(routes)) {
+      if (isClosed() || recomputeState === 'dirty') {
+        return
+      }
+      if (peerId === selfId || isBlocked(peerId)) {
+        continue
+      }
+      if (isDirectPeer(peerId)) {
+        promoteToDirect(peerId)
+        continue
+      }
+      const cur = peers.get(peerId)
+      if (cur?.phase === 'rejected') {
+        clearPeerGrace(peerId, cur)
+      } else if (cur?.phase === 'active') {
+        clearPeerGrace(peerId, cur)
+        notifyVirtualReady(peerId)
+      } else if (!descriptors.hasDescriptor(peerId)) {
+        if (cur?.phase !== 'awaiting' || cur.grace !== null) {
+          transitionPeer(peerId, {phase: 'awaiting', grace: null})
+        }
+      } else if (
+        admitVirtualPeer(peerId) &&
+        !isClosed() &&
+        virtualTransportsView.has(peerId)
+      ) {
+        notifyVirtualReady(peerId)
+      }
+    }
+
+    for (const peerId of Array.from(peers.keys())) {
+      if (isClosed()) {
+        return
+      }
+      if (peerId === selfId || isDirectPeer(peerId) || routes[peerId]) {
+        continue
+      }
+      const cur = peers.get(peerId)
+      if (!cur) {
+        continue
+      }
+      if (haveAllConfirmedNeighborsDropped(peerId, selfId)) {
+        const desc = getDescriptor(peerId)
+        if (desc) {
+          descriptors.markLeft(peerId, desc.seq)
+        }
+        removeVirtualPeer(peerId, peerDisconnectedErr, true)
+      } else if (cur.phase === 'direct') {
+        transitionPeer(peerId, null)
+      } else if (cur.grace === null) {
+        const timer = startTimer(unreachableGraceMs, () => {
+          const latest = peers.get(peerId)
+          if (
+            isClosed() ||
+            !latest ||
+            latest.phase === 'direct' ||
+            latest.grace !== timer
+          ) {
+            return
+          }
+          transitionPeer(peerId, {...latest, grace: null})
+          if (!isDirectPeer(peerId) && !routes[peerId]) {
+            removeVirtualPeer(peerId, peerDisconnectedErr)
+          }
+        })
+        transitionPeer(peerId, {...cur, grace: timer})
+      }
+    }
+  }
+
+  function recomputeTopologyAndRoutes(): void {
+    if (isClosed()) {
+      return
+    }
+    if (recomputeState !== 'idle') {
+      recomputeState = 'dirty'
+      return
+    }
+    try {
+      do {
+        recomputeState = 'running'
+        runRecomputePass()
+      } while ((recomputeState as RecomputeState) === 'dirty' && !isClosed())
+    } finally {
+      recomputeState = 'idle'
+    }
+    scheduleTargetsNotification()
+  }
+
+  const getComponentPeerIds = (): Set<string> =>
+    new Set([...getDirectPeerIds(), ...keys(routes)])
 
   // Select up to 2 rendezvous bridges per unreachable peer on each side of the tie-breaker:
   // - 'bridge-lo' (selfId < peerId): sends SDP offers to higher-ID newcomers/components.
@@ -796,11 +1126,8 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     peerId: string,
     directCount: number
   ): boolean => {
-    if (directCount >= maxBridgePeerDegree) {
-      return false
-    }
     const selfId = getSelfId()
-    if (!selfId) {
+    if (directCount >= maxBridgePeerDegree || !selfId) {
       return false
     }
     const wantLower = selfId < peerId
@@ -810,55 +1137,42 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
       peerId
     ])
     const selfKey = hashRingKey(bridgeSalt, selfId)
-    const candidates = new Set<string>([
-      selfId,
-      ...getDirectPeerIds(),
-      ...keys(routes)
-    ])
     let betterCount = 0
-    for (const id of candidates) {
-      if (!id || id === selfId) {
+    for (const id of getComponentPeerIds()) {
+      if (
+        !id ||
+        id === selfId ||
+        isBlocked(id) ||
+        (wantLower ? id >= peerId : id <= peerId) ||
+        getKnownDegree(id) >= maxBridgePeerDegree
+      ) {
         continue
       }
-      if (wantLower ? !(id < peerId) : !(id > peerId)) {
-        continue
-      }
-      const knownDeg = descriptors.getDescriptor(id)?.neighbors.length ?? 0
-      if (knownDeg >= maxBridgePeerDegree) {
-        continue
-      }
-      if (cmpStr(hashRingKey(bridgeSalt, id), selfKey) < 0) {
-        betterCount++
-        if (betterCount >= 2) {
-          return false
-        }
+      if (
+        cmpStr(hashRingKey(bridgeSalt, id), selfKey) < 0 &&
+        ++betterCount >= 2
+      ) {
+        return false
       }
     }
     return true
   }
 
-  const refreshPasswordSalt = (): void => {
-    const token = ++saltToken
-    derivedSalt = ''
-    if (!password) {
-      return
+  const clearRuntimeState = (): void => {
+    notifyToken = null
+    targetsCache = null
+    transitionBootstrap({phase: 'idle'})
+    clearRingDials()
+    for (const [id, rec] of Array.from(peers)) {
+      transitionPeer(id, null)
+      if (rec.phase === 'active') {
+        rec.transport.close?.()
+      }
     }
-    const targetRoomId = getRoomId()
-    void signRoomAuth(password, appId, targetRoomId, '@topology', 0)
-      .then(salt => {
-        if (
-          isDestroyed() ||
-          saltToken !== token ||
-          getRoomId() !== targetRoomId ||
-          !salt
-        ) {
-          return
-        }
-        derivedSalt = salt
-        recomputeTopologyAndRoutes()
-        scheduleTargetsNotification()
-      })
-      .catch(noOp)
+    routes = {}
+    everConfirmedNeighbors.clear()
+    quarantinedPeers.clear()
+    directRequirements.clear()
   }
 
   refreshPasswordSalt()
@@ -875,24 +1189,15 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     setOnTargetsChanged: cb => {
       targetsChangedCallback = cb
     },
-    scheduleTargetsNotification,
+    syncTargets: scheduleTargetsNotification,
     requireDirectPeer,
     setPeerMediaPinned,
     acceptMediaConnectRequest,
     notePeerDiscovered: peerId => {
-      if (
-        !isAllowedTargetPeer(peerId) ||
-        descriptors.getKnownRoster().has(peerId) ||
-        discoveredCandidates.has(peerId)
-      ) {
+      if (!isAllowedTargetPeer(peerId) || !recordDiscovered(peerId)) {
         return false
       }
-      if (!firstDiscoveryAt) {
-        firstDiscoveryAt = Date.now()
-      }
-      discoveredCandidates.set(peerId, true)
-      topologyVersion++
-      if (descriptors.getDescriptorCount() <= 1) {
+      if (bootstrap.phase !== 'converged' && bootstrap.phase !== 'settling') {
         scheduleTargetsNotification()
       }
       return true
@@ -901,43 +1206,57 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
       if (!isAllowedTargetPeer(peerId)) {
         return false
       }
-      if (isDirectPeer(peerId) || isRequiredDirectPeer(peerId)) {
+      if (isDirectPeer(peerId) || isRequiredForDirection(peerId, direction)) {
         return true
       }
-      const knownRoster = descriptors.getKnownRoster()
-      if (!knownRoster.has(peerId) && !discoveredCandidates.has(peerId)) {
-        if (!firstDiscoveryAt) {
-          firstDiscoveryAt = Date.now()
-        }
-        discoveredCandidates.set(peerId, true)
-        topologyVersion++
+      if (direction !== 'answer') {
+        recordDiscovered(peerId)
       }
-      const targets = computeEffectiveTargets()
       const directCount = getDirectPeerCount()
-      if (targets.has(peerId) && directCount < maxDirectPeers) {
-        return true
+      switch (direction) {
+        case 'answer':
+          // Answer to a targeted SDP offer we already vetted and sent; dropping
+          // it solely because a route appeared mid-flight strands the answerer
+          // until answeringTtlMs and triggers a spurious peer-connect-failed.
+          return directCount < maxBridgePeerDegree
+        case 'outbound': {
+          const targets = computeEffectiveTargets()
+          if (
+            (targets.has(peerId) && directCount < maxDirectPeers) ||
+            (directCount === 0 && (!targets.size || bootstrap.phase === 'open'))
+          ) {
+            return true
+          }
+          // Key off !routes[peerId] (not !knownRoster.has) so partitioned components re-bridge
+          // immediately even while stale descriptors remain cached within their 180 s TTL.
+          return (
+            bootstrap.phase === 'converged' &&
+            !routes[peerId] &&
+            !descriptors.hasLeft(peerId) &&
+            peers.get(peerId)?.phase !== 'rejected' &&
+            isDesignatedComponentBridge(peerId, directCount)
+          )
+        }
+        case 'inbound':
+          if (directCount >= maxBridgePeerDegree) {
+            return false
+          }
+          if (directCount < maxDirectPeers || !routes[peerId]) {
+            return true
+          }
+          // Compute targets first so syncBootstrap() runs before inspecting phase.
+          // Preserve 2nd-bridge redundancy if bridge 1's gossip arrives before
+          // the newcomer's offer reaches bridge 2.
+          return (
+            computeEffectiveTargets().has(peerId) ||
+            bootstrap.phase === 'settling' ||
+            saltState.phase === 'deriving' ||
+            (bootstrap.phase === 'converged' &&
+              isDesignatedComponentBridge(peerId, directCount))
+          )
+        default:
+          return unreachable(direction)
       }
-      if (
-        directCount === 0 &&
-        (targets.size === 0 ||
-          (firstDiscoveryAt > 0 &&
-            Date.now() - firstDiscoveryAt >= isolatedDialGraceMs))
-      ) {
-        return true
-      }
-      // Key off !routes[peerId] (not !knownRoster.has) so partitioned components re-bridge
-      // immediately even while stale descriptors remain cached within their 180 s TTL.
-      if (
-        direction === 'outbound' &&
-        hasCompletedInitialBootstrap &&
-        !routes[peerId] &&
-        !descriptors.hasLeft(peerId) &&
-        !isPeerCapacityRejected(peerId) &&
-        isDesignatedComponentBridge(peerId, directCount)
-      ) {
-        return true
-      }
-      return direction === 'inbound' && directCount < maxBridgePeerDegree
     },
     resolveHealthyNextHopId,
     getRoute: peerId => {
@@ -946,84 +1265,36 @@ export const createOverlayRouter = (deps: OverlayRouterDeps): OverlayRouter => {
     },
     getRoutesCopy: () =>
       fromEntries(entries(routes).map(([id, r]) => [id, {...r}])),
-    getReachablePeerIds: () => {
-      const allReachable = new Set<string>([
-        ...getDirectPeerIds(),
-        ...keys(routes)
-      ])
-      const out: string[] = []
-      for (const id of allReachable) {
-        if (resolveHealthyNextHopId(id)) {
-          out.push(id)
-        }
-      }
-      return out
-    },
-    isVirtualPeer: peerId => virtualTransportsView.has(peerId),
-    getVirtualPeerIds: () => virtualTransportsView.keys(),
-    getVirtualPeerCount: () => virtualTransportsView.size,
-    getVirtualTransport: peerId => virtualTransportsView.get(peerId),
-    setVirtualTransport: (peerId, transport) => {
-      setPeer(peerId, {
-        state: {phase: 'active', transport},
-        ...(routes[peerId] ? {hadRoute: true} : {}),
-        grace: null
-      })
-    },
-    detachVirtualTransport: (peerId, transport) => {
-      const curTransport = virtualTransportsView.get(peerId)
-      if (!curTransport) {
-        if (transport) {
-          onVirtualTransportDetached?.(peerId, transport)
-        }
-        return
-      }
-      if (transport && curTransport !== transport) {
-        return
-      }
-      onVirtualTransportDetached?.(peerId, curTransport)
-      setPeer(peerId, {state: {phase: 'none'}, grace: null})
-    },
-    clearUnreachableTimer,
-    clearCapacityRejected,
+    getReachablePeerIds: () =>
+      [...getComponentPeerIds()].filter(id => resolveHealthyNextHopId(id)),
+    virtualTransports: virtualTransportsView,
+    detachVirtualTransport,
+    onDirectPeerAdded,
+    onDirectPeerRemoved,
     ensureOriginVirtualPeer,
     recomputeTopologyAndRoutes,
-    deactivateVirtualPeerNow,
-    evictVirtualPeerNow,
+    removeVirtualPeer,
     quarantinePeer,
     clearQuarantined,
     isPeerQuarantined,
-    purgeConnectionPolicyPeer,
-    purgePeerRoutingState,
-    refreshPasswordSalt,
     resetForRoomIdChange: () => {
-      for (const [id, rec] of Array.from(peers.entries())) {
-        const vt = rec.state.phase === 'active' ? rec.state.transport : null
-        setPeer(id, idlePeer)
-        vt?.close?.()
+      if (isClosed()) {
+        return
       }
-      routes = {}
-      everConfirmedNeighbors.clear()
-      quarantinedPeers.clear()
-      directRequirements.clear()
-      hasCompletedInitialBootstrap = false
-      firstDiscoveryAt = 0
+      clearRuntimeState()
       topologyVersion++
+      refreshPasswordSalt()
     },
     destroy: () => {
-      ++saltToken
-      derivedSalt = ''
-      for (const [id, rec] of Array.from(peers.entries())) {
-        const vt = rec.state.phase === 'active' ? rec.state.transport : null
-        setPeer(id, idlePeer)
-        vt?.close?.()
+      if (lifecycle === 'closed') {
+        return
       }
-      routes = {}
-      everConfirmedNeighbors.clear()
+      lifecycle = 'closed'
+      saltState = {phase: 'plain'}
+      clearRuntimeState()
       discoveredCandidates.clear()
-      quarantinedPeers.clear()
-      directRequirements.clear()
       connectLimiter.clear()
+      targetsChangedCallback = null
     }
   }
 }
