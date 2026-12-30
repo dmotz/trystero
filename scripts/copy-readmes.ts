@@ -20,6 +20,7 @@ export interface RewriteOptions {
   baseUrl?: string
   ref?: string
   rootDir?: string
+  env?: NodeJS.ProcessEnv
 }
 
 export interface CopyReadmesOptions extends RewriteOptions {
@@ -211,7 +212,7 @@ export const rewriteRelativeDocLinks = (
   options: RewriteOptions = {}
 ): string => {
   const baseUrl = options.baseUrl ?? defaultGithubBaseUrl
-  const ref = options.ref ?? resolveGitRef(options.rootDir)
+  const ref = options.ref ?? resolveGitRef(options.rootDir, options.env)
   const rootDir = options.rootDir
 
   const lines = markdown.split('\n')
@@ -267,7 +268,7 @@ export const rewriteRelativeDocLinks = (
 export const copyReadmes = (options: CopyReadmesOptions = {}): void => {
   const root = options.rootDir ?? defaultRoot
   const baseUrl = options.baseUrl ?? defaultGithubBaseUrl
-  const ref = options.ref ?? resolveGitRef(root)
+  const ref = options.ref ?? resolveGitRef(root, options.env)
   const log = options.log ?? console.log
 
   for (const file of filesToCopy) {

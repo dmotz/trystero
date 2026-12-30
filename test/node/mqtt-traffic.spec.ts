@@ -643,10 +643,35 @@ const installMockWebSocket = () => {
   }
 }
 
+const realSetTimeout = globalThis.setTimeout
+const realDateNow = Date.now
+
 const flushAsync = async (rounds = 8): Promise<void> => {
   for (let i = 0; i < rounds; i++) {
     await new Promise<void>(resolve => setImmediate(resolve))
   }
+}
+
+// WebCrypto calls (identity setup, topic hashing) finish on the libuv
+// threadpool outside the mocked clock; poll on real wall time instead of
+// assuming a fixed number of setImmediate turns outlasts threadpool load.
+const waitForMock = async (
+  check: () => boolean,
+  timeoutMs = 5_000
+): Promise<void> => {
+  const deadline = realDateNow() + timeoutMs
+  let spins = 0
+  while (!check()) {
+    if (realDateNow() >= deadline) {
+      throw new Error('timed out waiting for mock condition')
+    }
+    if (spins++ < 4) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+    } else {
+      await new Promise<void>(resolve => realSetTimeout(resolve, 2))
+    }
+  }
+  await flushAsync()
 }
 
 const rtcPolyfill = MockRTCPeerConnection as unknown as typeof RTCPeerConnection
@@ -948,7 +973,7 @@ void test('MQTT suppresses announces on failed SUBACK, retries transient failure
     }
 
     sock.open()
-    await flushAsync()
+    await waitForMock(() => sock.subscribes.length === 1)
     assert.equal(sock.subscribes.length, 1)
     assert.equal(sock.subscribes[0]!.filters.length, 2)
     assert.equal(sock.publishes.length, 0)
@@ -989,7 +1014,7 @@ void test('MQTT does not publish between reconnect CONNACK and SUBACK and replay
 
   try {
     sockets[0]!.open()
-    await flushAsync()
+    await waitForMock(() => sockets[0]!.publishes.length === 1)
     assert.equal(sockets[0]!.publishes.length, 1)
 
     sockets[0]!.drop()
@@ -1089,7 +1114,7 @@ void test('MQTT retires on terminal SUBACK 135, rejects SUBACK 143, and cools do
       )
     }
     sock.open({serverKeepAlive: 0})
-    await flushAsync()
+    await waitForMock(() => sock.subscribes.length === 1)
     assert.equal(sock.subscribes.length, 1)
 
     t.mock.timers.tick(59_000)
@@ -1249,7 +1274,7 @@ void test('MQTT handles keepalive, serverKeepAlive, CONNACK timeout, and protoco
     // times out at +10s (1.5x) when PINGRESP is missing.
     const s1 = sockets[1]!
     s1.open({serverKeepAlive: 20})
-    await flushAsync()
+    await waitForMock(() => s1.publishes.length === 1)
     t.mock.timers.tick(19_999)
     assert.equal(s1.pings, 0)
     t.mock.timers.tick(1)
@@ -1350,7 +1375,7 @@ void test('MQTT evicts outbound topic aliases LRU and respects server maximumPac
   try {
     const sock = sockets[0]!
     sock.open({topicAliasMaximum: 1, serverKeepAlive: 0})
-    await flushAsync()
+    await waitForMock(() => sock.publishes.length === 2)
     assert.equal(sock.publishes.length, 2)
     // Both rooms bind alias 1 with their full topic (r2 evicts r1).
     assert.equal(sock.publishes[0]!.topicAlias, 1)
@@ -1368,25 +1393,34 @@ void test('MQTT evicts outbound topic aliases LRU and respects server maximumPac
     assert.equal(sock.publishes[3]!.rawTopic, sock.publishes[1]!.rawTopic)
     assert.equal(sock.publishes[3]!.topicAlias, 1)
 
-    // Tiny server maximumPacketSize drops oversized publish without crashing.
+    // Tiny server maximumPacketSize drops oversized subscribe/publish without crashing.
+    const errMock = t.mock.method(console, 'error', () => {})
     const smallStart = sockets.length
     rSmall = joinRoom(
       {
         appId: 'mqtt-max-pkt',
         relayConfig: {
           urls: [`wss://mqtt-maxpkt-${Math.random()}.test`],
-          warnOnRelayFailure: false
+          warnOnRelayFailure: true
         },
         rtcPolyfill
       },
       'r'
     )
-    const smallSock = sockets[smallStart]!
-    smallSock.open({maximumPacketSize: 16, serverKeepAlive: 0})
-    await flushAsync()
-    assert.equal(smallSock.subscribes.length, 0)
-    assert.equal(smallSock.publishes.length, 0)
-    assert.equal(smallSock.closed, false)
+    try {
+      const smallSock = sockets[smallStart]!
+      smallSock.open({maximumPacketSize: 16, serverKeepAlive: 0})
+      await waitForMock(() =>
+        errMock.mock.calls.some(call =>
+          String(call.arguments[0]).includes('MQTT packet too large')
+        )
+      )
+      assert.equal(smallSock.subscribes.length, 0)
+      assert.equal(smallSock.publishes.length, 0)
+      assert.equal(smallSock.closed, false)
+    } finally {
+      errMock.mock.restore()
+    }
   } finally {
     await Promise.all([
       r1.leave().catch(() => {}),
@@ -1415,7 +1449,7 @@ void test('MQTT handles CONNACK and DISCONNECT cooldown and terminal retirement'
   let room2: typeof room1 | undefined
   try {
     sockets[0]!.open()
-    await flushAsync()
+    await waitForMock(() => sockets[0]!.publishes.length === 1)
     sockets[0]!.deliver(encodeDisconnectV5(150))
     assert.equal(sockets[0]!.closed, true)
 

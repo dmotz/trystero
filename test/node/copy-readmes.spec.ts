@@ -164,7 +164,7 @@ void test('copyReadmes writes rewritten README.md and verbatim LICENSE into ever
     writeFileSync(join(tmp, 'packages/stray.txt'), 'ignore')
 
     const logs: string[] = []
-    copyReadmes({rootDir: tmp, log: msg => logs.push(msg)})
+    copyReadmes({rootDir: tmp, env: {}, log: msg => logs.push(msg)})
 
     const expectedCopiedReadme = [
       '# Trystero',
@@ -184,6 +184,23 @@ void test('copyReadmes writes rewritten README.md and verbatim LICENSE into ever
     }
     assert.equal(existsSync(join(tmp, 'packages/not-a-pkg/README.md')), false)
     assert.equal(logs.length, 4)
+
+    copyReadmes({
+      rootDir: tmp,
+      env: {GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: '1.2.3'},
+      log: () => {}
+    })
+    const expectedTaggedReadme = [
+      '# Trystero',
+      `See [State](${defaultGithubBaseUrl}blob/1.2.3/docs/state.md) and [Migration](${defaultGithubBaseUrl}blob/1.2.3/MIGRATION.md).`
+    ].join('\n')
+    assert.equal(readFileSync(join(tmp, 'README.md'), 'utf8'), rootReadme)
+    for (const pkg of ['alpha', 'beta']) {
+      assert.equal(
+        readFileSync(join(tmp, 'packages', pkg, 'README.md'), 'utf8'),
+        expectedTaggedReadme
+      )
+    }
   } finally {
     rmSync(tmp, {recursive: true, force: true})
   }
