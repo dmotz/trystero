@@ -40,7 +40,7 @@
   },
   "dependencies": {
     "@trystero-p2p/core": "workspace:*",
-    "firebase": "^13.2.0"
+    "firebase": "^13.5.1"
   },
   "engines": {
     "node": ">=22"
