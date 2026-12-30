@@ -1,6 +1,6 @@
 {
   "name": "@trystero-p2p/core",
-  "version": "0.27.0",
+  "version": "0.27.1",
   "description": "Simple, serverless WebRTC",
   "keywords": [
     "bittorrent",

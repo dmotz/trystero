@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.27.1](https://github.com/dmotz/trystero/releases/tag/0.27.1) - 2026-12-29
+
+### Improvements
+
+- 📡 **MQTT** - dropped `mqtt.js` in favor of a lightweight, zero-dependency
+  MQTT 5.0 WebSocket client, cutting the `@trystero-p2p/mqtt` bundle size by
+  over 60% (~122 KB to ~45.9 KB Brotli).
+- 📡 **MQTT** - significantly reduced broker traffic and improved reliability:
+  lowered default redundancy from `4` to `2`, enabled MQTT 5.0 `No Local`
+  (suppressing self-echoes) and topic aliases, batched `SUBSCRIBE`/`UNSUBSCRIBE`
+  packets, awaited `SUBACK` before announcing with a trimmed single-retry warmup
+  burst, and added rate-limit cooldown/backoff and broker retirement handling.
+- 📡 **MQTT** - exported `setRelayConnectivity()` from `@trystero-p2p/mqtt` for
+  parity with `nostr`, `torrent`, and `ws-relay`.
+- 🐦 **Nostr** - updated `defaultRelayUrls`, pruning unresponsive relays and
+  adding healthy ones.
+- Reduced signaling traffic when peers leave gracefully via `room.leave()` by
+  skipping unnecessary re-announce bursts (while still re-announcing on
+  unexpected disconnects or when a `maxUsers` slot opens for a waiting peer).
+- Custom strategies (`createStrategy()` / `createTopicStrategy()`) can now
+  configure `announceWarmupIntervalsMs`, and relays that suppress self-echoes
+  now register their signal path eagerly on subscribe.
+
 ## [0.27.0](https://github.com/dmotz/trystero/releases/tag/0.27.0) - 2026-11-11
 
 ### Improvements
