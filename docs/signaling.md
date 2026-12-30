@@ -31,7 +31,7 @@ identical:
 | Package                                     | Setup needed                       | Best when you want...                                                                               |
 | ------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------- |
 | **`trystero`** _(or `@trystero-p2p/nostr`)_ | **None**                           | Zero-config peer discovery across a large pool of public Nostr relays (default redundancy: `5`)     |
-| **`@trystero-p2p/mqtt`**                    | **None** _(or custom broker URL)_  | Zero-config public MQTT-over-WebSocket brokers (default redundancy: `4`) or an existing MQTT broker |
+| **`@trystero-p2p/mqtt`**                    | **None** _(or custom broker URL)_  | Zero-config public MQTT-over-WebSocket brokers (default redundancy: `2`) or an existing MQTT broker |
 | **`@trystero-p2p/torrent`**                 | **None** _(or custom tracker URL)_ | Zero-config public WebTorrent trackers (default redundancy: `3`) with minimal bundle size           |
 | **`@trystero-p2p/supabase`**                | Supabase project URL + anon key    | Signaling over your own managed Supabase Realtime project                                           |
 | **`@trystero-p2p/firebase`**                | Firebase Realtime DB URL           | Signaling over your own Firebase Realtime Database                                                  |
@@ -66,10 +66,10 @@ streams, self-certifying `peerId`/`userId` handshakes, and signed `makeState` /
 | ---------------------------------- | ---------: | ----------: | ----------: | --------------------: |
 | `@trystero-p2p/ws-relay`           |   ~41.5 KB |    ~46.7 KB |    ~54.0 KB |              ~59.2 KB |
 | `@trystero-p2p/torrent`            |   ~42.6 KB |    ~47.8 KB |    ~55.1 KB |              ~60.3 KB |
+| `@trystero-p2p/mqtt`               |   ~45.9 KB |    ~51.0 KB |    ~58.3 KB |              ~63.6 KB |
 | `trystero` / `@trystero-p2p/nostr` |   ~46.3 KB |    ~51.5 KB |    ~58.8 KB |              ~64.1 KB |
 | `@trystero-p2p/firebase`           |   ~81.6 KB |    ~86.8 KB |    ~94.1 KB |              ~99.2 KB |
 | `@trystero-p2p/supabase`           |   ~85.8 KB |    ~91.0 KB |    ~98.2 KB |             ~103.4 KB |
-| `@trystero-p2p/mqtt`               |  ~122.0 KB |   ~127.0 KB |   ~134.3 KB |             ~139.5 KB |
 
 With a bundler (Vite, Rollup, esbuild, webpack, Next.js), you only pay for
 [`roles()`](./roles.md) (~5.2 KB) or [`scale()`](./scaling.md) (~12.5 KB) when
@@ -116,7 +116,7 @@ import {defaultRelayUrls, getRelaySockets, setRelayConnectivity} from 'trystero'
 console.log(defaultRelayUrls) // built-in relay URLs (nostr, mqtt, torrent)
 console.log(getRelaySockets()) // { "wss://...": WebSocket } (nostr, mqtt, torrent, ws-relay)
 
-// Manual connectivity control (nostr, torrent, ws-relay):
+// Manual connectivity control (nostr, mqtt, torrent, ws-relay):
 setRelayConnectivity('offline') // close relay sockets & hold reconnection
 setRelayConnectivity('online') // reconnect immediately (manual mode)
 setRelayConnectivity('auto') // default: follow browser online/offline events
@@ -312,10 +312,12 @@ export const joinRoom = createTopicStrategy({
   `SHA-256` (`trystero:<appId>:<roomId>`) before touching any relay, so plain
   `appId` and `roomId` strings aren't broadcast in cleartext topic names.
 - **Fast startup burst, quiet steady state**: When a room opens, Trystero emits
-  a short warmup burst (`233 ms`, `533 ms`, `1,333 ms`) so simultaneous joiners
-  find each other almost immediately, then settles into a quiet 60-second
-  heartbeat (`10s`+ tracker-controlled on BitTorrent) and re-bursts if a peer
-  drops.
+  a short warmup burst (`233 ms`, `533 ms`, `1,333 ms`; a single `533 ms` retry
+  on MQTT, which awaits `SUBACK` first) so simultaneous joiners find each other
+  almost immediately, then settles into a quiet 60-second heartbeat (`10s`+
+  tracker-controlled on BitTorrent) and re-bursts if a peer drops unexpectedly
+  (skipping graceful `room.leave()` unless a `maxUsers` slot opens for a
+  previously rejected peer).
 - **Reference-counted sockets**: Relay WebSockets (`nostr`, `torrent`,
   `ws-relay`) and MQTT clients are pooled and reference-counted across active
   rooms in the same process. When the last active room calls `room.leave()`,

@@ -5,6 +5,7 @@ import {
   makeSocket,
   setRelayConnectivity
 } from '../../packages/core/src/relay-manager.ts'
+import {setRelayConnectivity as mqttSetRelayConnectivity} from '../../packages/mqtt/src/index.ts'
 import {setRelayConnectivity as nostrSetRelayConnectivity} from '../../packages/nostr/src/index.ts'
 import {setRelayConnectivity as torrentSetRelayConnectivity} from '../../packages/torrent/src/index.ts'
 import {setRelayConnectivity as trysteroSetRelayConnectivity} from '../../packages/trystero/src/index.ts'
@@ -169,6 +170,7 @@ void test(
   {timeout: 5_000},
   async () => {
     assert.equal(typeof nostrSetRelayConnectivity, 'function')
+    assert.equal(mqttSetRelayConnectivity, nostrSetRelayConnectivity)
     assert.equal(torrentSetRelayConnectivity, nostrSetRelayConnectivity)
     assert.equal(wsRelaySetRelayConnectivity, nostrSetRelayConnectivity)
     assert.equal(trysteroSetRelayConnectivity, nostrSetRelayConnectivity)

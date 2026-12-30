@@ -405,6 +405,7 @@ export type StrategyAdapter<
   TConfig extends BaseRoomConfig = JoinRoomConfig
 > = {
   defaultConfig?: Partial<TConfig>
+  announceWarmupIntervalsMs?: readonly number[]
   init: (config: TConfig) => MaybePromise<TRelay> | Array<MaybePromise<TRelay>>
   subscribe: (
     relay: TRelay,
@@ -412,7 +413,8 @@ export type StrategyAdapter<
     selfTopic: string,
     onMessage: StrategyOnMessage,
     getOffers: (n: number) => Promise<OfferRecord[]>,
-    context: StrategyContext<TConfig>
+    context: StrategyContext<TConfig>,
+    registerSignalPeer?: (signalPeer: SignalPeer) => void
   ) => MaybePromise<() => void>
   announce: (
     relay: TRelay,
@@ -427,6 +429,7 @@ export type TopicStrategyAdapter<
   TConfig extends BaseRoomConfig = JoinRoomConfig
 > = {
   defaultConfig?: Partial<TConfig>
+  announceWarmupIntervalsMs?: readonly number[]
   steadyAnnounceIntervalMs?: number
   reannounceOnDisconnect?: boolean
   init: (config: TConfig) => MaybePromise<TRelay> | Array<MaybePromise<TRelay>>

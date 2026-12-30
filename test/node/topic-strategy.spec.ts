@@ -2,13 +2,22 @@ import assert from 'node:assert/strict'
 import test from './test.ts'
 import {
   createTopicStrategy,
+  createUserIdentity,
+  scale,
   type StrategyMessage,
   type TopicPublishContext,
   type TopicSubscriptionContext
 } from '../../packages/core/src/index.ts'
 import {encrypt, genKey} from '../../packages/core/src/crypto.ts'
 import {buildSignalAad} from '../../packages/core/src/signal-handler.ts'
-import {higherPeerId, MockPeer, testPeerId} from './peer-harness.ts'
+import {createMemoryRtcRealm} from './memory-rtc.ts'
+import {
+  encodeInternalAction,
+  higherPeerId,
+  lowerPeerId,
+  MockPeer,
+  testPeerId
+} from './peer-harness.ts'
 
 type SdpInit = {type: string; sdp?: string}
 
@@ -476,5 +485,275 @@ void test(
     }
 
     assert.equal(activeSubscriptions, 0)
+  }
+)
+
+void test(
+  'Trystero: createTopicStrategy honors custom announceWarmupIntervalsMs without extra recovery pulse',
+  {timeout: 5_000},
+  async () => {
+    let announceCount = 0
+    const joinRoom = createTopicStrategy({
+      announceWarmupIntervalsMs: [80],
+      steadyAnnounceIntervalMs: 60_000,
+      init: () => ({}),
+      subscribeTopic: () => () => {},
+      publishTopic: (_relay, _topic, _msg, {kind}) => {
+        if (kind === 'announce') {
+          announceCount++
+        }
+      }
+    })
+    const room = joinRoom(
+      {
+        appId: `topic-custom-warmup-${Date.now()}`,
+        rtcPolyfill:
+          MockRTCPeerConnection as unknown as typeof RTCPeerConnection
+      },
+      'room'
+    )
+
+    try {
+      await waitFor(() => announceCount === 1)
+      await waitFor(() => announceCount === 2, 500)
+      await wait(400)
+      assert.equal(
+        announceCount,
+        2,
+        'custom warmup should emit only initial announce plus configured retries'
+      )
+    } finally {
+      await room.leave().catch(() => {})
+    }
+  }
+)
+
+void test(
+  'Trystero: graceful peer leave does not trigger a reannounce burst',
+  {timeout: 5_000},
+  async () => {
+    let root: CapturedSubscription | undefined
+    let announceCount = 0
+    const joinRoom = createTopicStrategy({
+      announceWarmupIntervalsMs: [60],
+      init: () => ({}),
+      subscribeTopic: (_relay, topic, onMessage, {kind}) => {
+        if (kind === 'root') {
+          root = {topic, onMessage, kind}
+        }
+        return () => {}
+      },
+      publishTopic: (_relay, _topic, _msg, {kind}) => {
+        if (kind === 'announce') {
+          announceCount++
+        }
+      }
+    })
+    const appId = `topic-graceful-leave-${Date.now()}`
+    const room = joinRoom(
+      {
+        appId,
+        rtcPolyfill:
+          MockRTCPeerConnection as unknown as typeof RTCPeerConnection
+      },
+      'room'
+    )
+
+    try {
+      await waitFor(() => announceCount === 2 && root !== undefined)
+      const peer = new MockPeer()
+      const remotePeerId = testPeerId('graceful-remote')
+      const offerId = 'offer-graceful'
+      const answer = await encrypt(
+        genKey('', appId, 'room'),
+        'answer-sdp',
+        buildSignalAad('answer', remotePeerId, offerId)
+      )
+      await root!.onMessage(root!.topic, {
+        peerId: remotePeerId,
+        offerId,
+        answer,
+        peer
+      })
+      await waitFor(() => Boolean(peer.handlers.data))
+
+      const before = announceCount
+      peer.handlers.data!(encodeInternalAction('leave'))
+      await wait(200)
+      assert.equal(
+        announceCount,
+        before,
+        'graceful leave must not re-burst root announcements'
+      )
+    } finally {
+      await room.leave().catch(() => {})
+    }
+  }
+)
+
+void test(
+  'Trystero: graceful leave reannounces only when opening a maxUsers slot for a rejected waiter',
+  {timeout: 10_000},
+  async () => {
+    const realm = createMemoryRtcRealm()
+    const listeners = new Map<
+      string,
+      Set<{owner: string; fn: TopicOnMessage}>
+    >()
+    const announcesByOwner = new Map<string, number>()
+
+    const makeJoin = (owner: string) =>
+      createTopicStrategy({
+        announceWarmupIntervalsMs: [50],
+        steadyAnnounceIntervalMs: 60_000,
+        init: () => ({}),
+        subscribeTopic: (_relay, topic, onMessage) => {
+          const entry = {owner, fn: onMessage}
+          let set = listeners.get(topic)
+          if (!set) {
+            set = new Set()
+            listeners.set(topic, set)
+          }
+          set.add(entry)
+          return () => {
+            set.delete(entry)
+          }
+        },
+        publishTopic: (_relay, topic, msg, {kind}) => {
+          if (kind === 'announce') {
+            announcesByOwner.set(owner, (announcesByOwner.get(owner) ?? 0) + 1)
+          }
+          for (const sub of listeners.get(topic) ?? []) {
+            // Suppress self-echo to mirror MQTT 5 No Local.
+            if (sub.owner !== owner) {
+              queueMicrotask(() => void sub.fn(topic, msg))
+            }
+          }
+        }
+      })
+
+    const appId = `topic-maxusers-waiter-${Date.now()}`
+    const [userA, userB, userC] = await Promise.all([
+      createUserIdentity(),
+      createUserIdentity(),
+      createUserIdentity()
+    ])
+    const roomA = makeJoin('a')(
+      {appId, identity: userA, maxUsers: 2, rtcPolyfill: realm.rtcPolyfill},
+      'room'
+    )
+    const roomB1 = makeJoin('b1')(
+      {appId, identity: userB, maxUsers: 2, rtcPolyfill: realm.rtcPolyfill},
+      'room'
+    )
+    const roomB2 = makeJoin('b2')(
+      {appId, identity: userB, maxUsers: 2, rtcPolyfill: realm.rtcPolyfill},
+      'room'
+    )
+    let roomC: ReturnType<typeof roomA.leave> extends Promise<void>
+      ? typeof roomA | undefined
+      : never
+
+    try {
+      await waitFor(
+        () =>
+          Object.keys(roomA.getPeers()).length === 2 &&
+          (announcesByOwner.get('a') ?? 0) === 2
+      )
+
+      const cErrors: string[] = []
+      roomC = makeJoin('c')(
+        {appId, identity: userC, maxUsers: 2, rtcPolyfill: realm.rtcPolyfill},
+        'room'
+      )
+      roomC.onError(err => cErrors.push(err.code))
+      await waitFor(() => cErrors.includes('room-full'))
+      await wait(120)
+
+      // Leaving one of userB's two tabs keeps userB in the room (no slot opened).
+      const beforeB1Leave = announcesByOwner.get('a') ?? 0
+      await roomB1.leave()
+      await waitFor(() => Object.keys(roomA.getPeers()).length === 1)
+      await wait(120)
+      assert.equal(announcesByOwner.get('a'), beforeB1Leave)
+
+      // Leaving userB's last tab opens a slot and wakes waiting userC.
+      await roomB2.leave()
+      await waitFor(() => (announcesByOwner.get('a') ?? 0) > beforeB1Leave)
+      await waitFor(() => Boolean(roomA.getUsers()[userC.userId]))
+
+      // Once the waiter was woken and no new waiter was rejected, userC leaving
+      // gracefully does not trigger another reannounce burst.
+      await wait(120)
+      const beforeCLeave = announcesByOwner.get('a') ?? 0
+      await roomC.leave()
+      await waitFor(() => Object.keys(roomA.getPeers()).length === 0)
+      await wait(120)
+      assert.equal(announcesByOwner.get('a'), beforeCLeave)
+    } finally {
+      await Promise.all([
+        roomA.leave().catch(() => {}),
+        roomB1.leave().catch(() => {}),
+        roomB2.leave().catch(() => {}),
+        roomC?.leave().catch(() => {})
+      ])
+      realm.clear()
+    }
+  }
+)
+
+void test(
+  'Trystero: createTopicStrategy registers signalPeer on subscribe for relays without self-echo',
+  {timeout: 5_000},
+  async () => {
+    const relay0Subs = new Map<string, TopicOnMessage>()
+    let relay1Ready = false
+    const relay1Signals: string[] = []
+    const joinRoom = createTopicStrategy<number>({
+      announceWarmupIntervalsMs: [],
+      init: () => [0, 1],
+      subscribeTopic: (relayId, _topic, onMessage, {kind}) => {
+        if (relayId === 0) {
+          relay0Subs.set(kind, onMessage)
+        } else if (kind === 'root') {
+          relay1Ready = true
+        }
+        return () => {}
+      },
+      publishTopic: (relayId, _topic, msg, {kind}) => {
+        if (relayId === 1 && kind === 'signal') {
+          relay1Signals.push(
+            typeof msg === 'string' ? msg : JSON.stringify(msg)
+          )
+        }
+      }
+    })
+    const appId = `topic-eager-signal-peer-${Date.now()}`
+    const room = joinRoom(
+      {
+        appId,
+        use: [scale()],
+        rtcPolyfill:
+          MockRTCPeerConnection as unknown as typeof RTCPeerConnection
+      },
+      'room'
+    )
+
+    try {
+      const {peerId: selfId} = await room.getSelf()
+      await waitFor(() => relay0Subs.has('root') && relay1Ready)
+      // Discover a lower-ID peer strictly on relay 0; relay 1 has never
+      // received any message (including self-echo), yet scale()'s dialPeer
+      // must still be able to signal on relay 1.
+      const {hashTopic} = await import('../../packages/core/src/crypto.ts')
+      const {libName, topicPath} =
+        await import('../../packages/core/src/utils.ts')
+      const rootTopic = await hashTopic(topicPath(libName, appId, 'room'))
+      await relay0Subs.get('root')!(rootTopic, {peerId: lowerPeerId(selfId)})
+      await waitFor(() => relay1Signals.length > 0)
+      assert.ok(relay1Signals.length >= 1)
+    } finally {
+      await room.leave().catch(() => {})
+    }
   }
 )

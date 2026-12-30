@@ -437,6 +437,7 @@ export const createSignalHandler = (
   handleMessage: (
     relayId: number
   ) => (topic: string, msg: unknown, signalPeer: SignalPeer) => Promise<void>
+  registerSignalPeer: (relayId: number, signalPeer: SignalPeer) => void
   dialPeer: (peerId: string) => void
 } => {
   const {
@@ -1288,6 +1289,10 @@ export const createSignalHandler = (
     })
 
   return {
+    registerSignalPeer: (relayId: number, signalPeer: SignalPeer): void => {
+      relaySignalPeers[relayId] = signalPeer
+    },
+
     handleMessage:
       (relayId: number) =>
       async (

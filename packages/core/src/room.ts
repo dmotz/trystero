@@ -991,6 +991,11 @@ export const createRoomWithBridge = <
       scaleProvider?.markPeerBanned(id)
     }
 
+    const wasFullWithWaiters =
+      maxUsers !== undefined &&
+      hasRejectedFullWaiter &&
+      getUsersSet(true).size >= maxUsers
+
     clearPendingPeer(id, err)
     clearSubsystems(id, err)
     const [wasActive, isLast, uid, directPeer] = removePeerEntry(id)
@@ -1004,7 +1009,18 @@ export const createRoomWithBridge = <
         directPeer.destroy()
       }
       scaleProvider?.removeDirectPeer(id, directPeer, err)
-      onPeerLeave(id, !banned && reason !== roomFullErr)
+      const openedSlotForWaiter =
+        wasFullWithWaiters &&
+        maxUsers !== undefined &&
+        getUsersSet(true).size < maxUsers
+      const shouldReannounce =
+        !banned &&
+        reason !== roomFullErr &&
+        (reason !== peerLeftRoomErr || openedSlotForWaiter)
+      if (shouldReannounce && openedSlotForWaiter) {
+        hasRejectedFullWaiter = false
+      }
+      onPeerLeave(id, shouldReannounce)
     } else if (wasActive) {
       scaleProvider?.removeDirectPeer(id, undefined, err)
     }
@@ -1127,6 +1143,7 @@ export const createRoomWithBridge = <
 
   const reservedAdmissionUsers = new Map<string, string>()
   const rejectedFullPeerUsers = createBoundedCache<string, string>(256)
+  let hasRejectedFullWaiter = false
 
   const getUsersSet = (
     includeReserved = false,
@@ -1166,11 +1183,14 @@ export const createRoomWithBridge = <
       peerEntries.get(peerId)?.userId ??
       scaleProvider?.getPeerUserId(peerId) ??
       rejectedFullPeerUsers.get(peerId)
-    return (
-      !isPeerBanned(getLocalSelfId()) &&
-      !isPeerBanned(peerId) &&
-      !(knownUid !== undefined && isFullForPeer(peerId, true))
-    )
+    if (isPeerBanned(getLocalSelfId()) || isPeerBanned(peerId)) {
+      return false
+    }
+    if (knownUid !== undefined && isFullForPeer(peerId, true)) {
+      hasRejectedFullWaiter = true
+      return false
+    }
+    return true
   }
 
   const rejectPeer = (
@@ -1186,6 +1206,7 @@ export const createRoomWithBridge = <
     if (isBan) {
       scaleProvider?.markPeerBanned(id)
     } else {
+      hasRejectedFullWaiter = true
       const knownUid =
         peerEntries.get(id)?.userId ?? scaleProvider?.getPeerUserId(id)
       if (knownUid) {

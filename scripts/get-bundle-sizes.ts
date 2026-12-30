@@ -87,10 +87,10 @@ const maxBundleKb: Record<
     'core+both': 104.5
   },
   mqtt: {
-    core: 123.0,
-    'core+roles': 128.5,
-    'core+scale': 135.5,
-    'core+both': 140.5
+    core: 47.0,
+    'core+roles': 52.5,
+    'core+scale': 59.5,
+    'core+both': 65.0
   }
 }
 
