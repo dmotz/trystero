@@ -77,8 +77,8 @@ void test('TypeScript ergonomics: Widen<T> preserves literal & discriminated uni
     }
 
     // 4. TypeScript interface (no index signature), readonly tuples/arrays, and optional properties
-    const moveAction = room.makeAction<PlayerMove>('move')
-    const moveReq = room.makeAction<PlayerMove, PlayerMove>('moveReq', {
+    room.makeAction<PlayerMove>('move')
+    room.makeAction<PlayerMove, PlayerMove>('moveReq', {
       kind: 'request'
     })
     const lastMove = room.makeState<PlayerMove>('lastMove', {
@@ -107,8 +107,6 @@ void test('TypeScript ergonomics: Widen<T> preserves literal & discriminated uni
       ],
       playerId: 'alice'
     })
-    void moveAction
-    void moveReq
 
     // 5. Non-JSON types remain rejected at compile time
     if (false as boolean) {
@@ -138,10 +136,12 @@ void test('TypeScript ergonomics: Widen<T> preserves literal & discriminated uni
       )
       fullRoom.onRoleChange(
         ({userId, roles: nextRoles, previousRoles, local}) => {
-          void (userId satisfies string)
-          void (nextRoles satisfies readonly string[])
-          void (previousRoles satisfies readonly string[])
-          void (local satisfies boolean)
+          assert.ok([
+            userId satisfies string,
+            nextRoles satisfies readonly string[],
+            previousRoles satisfies readonly string[],
+            local satisfies boolean
+          ])
         }
       )
       void fullRoom.getTopology()

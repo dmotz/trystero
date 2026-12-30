@@ -54,7 +54,6 @@ import {
 } from '../../packages/core/src/scale/index.ts'
 import {createOverlaySequencer} from '../../packages/core/src/scale/seq.ts'
 import {
-  buildSignalAad,
   createSignalHandler,
   prunePeerStates
 } from '../../packages/core/src/signal-handler.ts'
@@ -74,7 +73,6 @@ import {
   joinRoom as joinWsRelayRoom
 } from '../../packages/ws-relay/src/index.ts'
 import {createWsRelayServer} from '../../packages/ws-relay/src/server.ts'
-import {encrypt, genKey} from '../../packages/core/src/crypto.ts'
 import {
   MockDataChannel,
   MockPeer,
@@ -204,8 +202,7 @@ void test('Torrent OfferPoolState + LeaseEntryState (R1): in-process peers conne
   assert.ok(addr && typeof addr === 'object')
 
   wss.on('connection', socket => {
-    socket.on('message', (raw, isBinary) => {
-      void isBinary
+    socket.on('message', raw => {
       const text = Buffer.isBuffer(raw)
         ? raw.toString('utf8')
         : Array.isArray(raw)
@@ -1284,8 +1281,6 @@ void test('StateManager SlotFlushState (R11): pending set() resolves cleanly on 
     val: 'stale-before-leave'
   })
   const {appId: _a, roomId: _r, ...wireStale} = staleRec
-  void _a
-  void _r
   handlerB!({t: 'rec', r: wireStale}, {peerId: epA.peerId, userId: uA.userId})
   await Promise.resolve()
   bobOnline = false
@@ -1310,8 +1305,6 @@ void test('StateManager SlotFlushState (R11): pending set() resolves cleanly on 
     val: 'multi-device-online'
   })
   const {appId: _a2, roomId: _r2, ...wireLive} = liveRec
-  void _a2
-  void _r2
   handlerB!({t: 'rec', r: wireLive}, {peerId: epA.peerId, userId: uA.userId})
   readerMgr.setUserPresence(uA.userId, true)
   readerMgr.onPeerJoined('second-device-peer', uA.userId, true)
@@ -2172,10 +2165,6 @@ void test('RoomLifecycleState & RelayAnnounceState: stopAnnouncing is terminal, 
   sockClient.close?.()
   await assert.rejects(() => sockClient.ready, /closed/i)
   await wsRelay.close()
-
-  void buildSignalAad
-  void encrypt
-  void genKey
 })
 
 void test('Mqtt TopicSubscriptionState & InitialConnect (R4): broker failing initial connect self-heals on reconnect', async () => {

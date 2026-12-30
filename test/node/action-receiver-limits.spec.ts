@@ -167,7 +167,7 @@ void test('Q9: pre-listener inline ring buffer holds 32 drop-oldest messages wit
   controls.length = 0
 
   // 2. Saturate all 64 per-peer bulk transfer slots on a registered action ('bulk-hold')
-  const bulkHold = wire.makeWireAction('bulk-hold')
+  wire.makeWireAction('bulk-hold')
   for (let id = 0; id < 64; id++) {
     wire.handleData('peer', start(id, 20_000, {type: 'bulk-hold'}))
   }
@@ -202,7 +202,7 @@ void test('Q9: pre-listener inline ring buffer holds 32 drop-oldest messages wit
   // Clear 'peer' and verify the reverse direction: filling 32 pre-listener inline slots does NOT consume any of the 64 bulk slots
   wire.clearPeer('peer')
   controls.length = 0
-  const preInline = wire.makeWireAction<string>('pre-inline')
+  wire.makeWireAction<string>('pre-inline')
   for (let i = 0; i < 40; i++) {
     const body = encoder.encode(`msg-${i}`)
     wire.handleData(
@@ -225,8 +225,6 @@ void test('Q9: pre-listener inline ring buffer holds 32 drop-oldest messages wit
   wire.handleData('peer', start(200, 20_000, {type: 'bulk-hold'}))
   assert.equal(controls.length, 1)
   assert.equal(controls[0]!.kind, 4)
-  void bulkHold
-  void preInline
 
   // 4. 10s TTL expiry on pre-listener inline ring buffer
   const ttlAction = wire.makeWireAction<string>('ttl-chat')
