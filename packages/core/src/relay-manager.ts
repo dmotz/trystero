@@ -419,7 +419,8 @@ export const releaseRelayLease = (leaseTarget: unknown): void => {
 export const createRelayManager = <TRelay extends object>(
   getSocket: (relay: TRelay) => WebSocket | undefined,
   closeRelay?: (relay: TRelay) => void,
-  isRelayClosed?: (relay: TRelay) => boolean
+  isRelayClosed?: (relay: TRelay) => boolean,
+  onConnectivity?: (relay: TRelay, online: boolean) => void
 ): {
   register: (key: string, createRelay: () => TRelay) => TRelay
   lease: (relay: TRelay, readyP: Promise<TRelay>) => Promise<TRelay>
@@ -430,12 +431,19 @@ export const createRelayManager = <TRelay extends object>(
   const relayKeys = new WeakMap<TRelay, string>()
   const leaseCounts = new WeakMap<TRelay, number>()
   const closedRelays = new WeakSet<TRelay>()
+  const controllers = new WeakMap<TRelay, SocketController>()
   const checkClosed = isRelayClosed ?? defaultIsRelayClosed
 
   const unpool = (relay: TRelay): void => {
     const key = relayKeys.get(relay)
     if (key !== undefined && pooledByKey.get(key) === relay) {
       pooledByKey.delete(key)
+    }
+    const controller = controllers.get(relay)
+    if (controller) {
+      controllers.delete(relay)
+      socketControllers.delete(controller)
+      socketWakeFns.delete(relay)
     }
   }
 
@@ -448,9 +456,27 @@ export const createRelayManager = <TRelay extends object>(
         relay = undefined
       }
       if (!relay) {
-        relay = createRelay()
-        pooledByKey.set(key, relay)
-        relayKeys.set(relay, key)
+        const created = createRelay()
+        relay = created
+        pooledByKey.set(key, created)
+        relayKeys.set(created, key)
+        if (onConnectivity) {
+          if (relayConnectivity === 'auto') {
+            attachOnlineWatcher()
+          }
+          const controller: SocketController = [
+            () => onConnectivity(created, false),
+            () => onConnectivity(created, true)
+          ]
+          controllers.set(created, controller)
+          socketControllers.add(controller)
+          socketWakeFns.set(created, () => {
+            if (!isRelayOffline) {
+              onConnectivity(created, true)
+            }
+          })
+          onConnectivity(created, !isRelayOffline)
+        }
       } else {
         socketWakeFns.get(relay)?.()
       }

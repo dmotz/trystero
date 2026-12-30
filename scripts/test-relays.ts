@@ -1,7 +1,12 @@
 import chalk from 'chalk'
-import mqtt from 'mqtt'
 import WebSocket from 'ws'
 import {genId} from '../packages/core/src/utils.ts'
+import {
+  createPacketDecoder,
+  disconnectPacket,
+  encodeConnect,
+  parseBrokerUrl
+} from '../packages/mqtt/src/protocol.ts'
 import {
   createEvent,
   createSigner,
@@ -102,15 +107,59 @@ const formatRelayOutput = (
 
 const testMqttRelay = async (url: string): Promise<string> => {
   const startMs = Date.now()
-  const client = mqtt.connect(url)
+  let socket: WebSocket | null = null
   let timeout: ReturnType<typeof setTimeout> | null = null
 
   try {
+    const endpoint = parseBrokerUrl(url)
+    socket = new WebSocket(endpoint.url, ['mqtt'])
+    const active = socket
+    const decode = createPacketDecoder(5)
+
     await new Promise<void>((resolve, reject) => {
       timeout = setTimeout(() => reject(new Error('timeout')), timeLimitMs)
 
-      client.on('connect', () => resolve())
-      client.on('error', error => reject(error))
+      active.on('open', () => {
+        active.send(
+          encodeConnect({
+            version: 5,
+            clientId: genId(16),
+            keepalive: 60,
+            ...(endpoint.username !== undefined
+              ? {username: endpoint.username}
+              : {}),
+            ...(endpoint.password !== undefined
+              ? {password: endpoint.password}
+              : {})
+          })
+        )
+      })
+      active.on('message', (raw: WebSocket.RawData) => {
+        try {
+          const chunk = Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.isBuffer(raw)
+              ? raw
+              : Buffer.from(raw)
+          decode(chunk, pkt => {
+            if (pkt.type !== 'connack') {
+              reject(new Error(`unexpected packet: ${pkt.type}`))
+              return false
+            }
+            if (pkt.code === 0) {
+              active.send(disconnectPacket)
+              resolve()
+            } else {
+              reject(new Error(`CONNACK ${pkt.code}`))
+            }
+            return false
+          })
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(toErrMsg(error)))
+        }
+      })
+      active.on('error', error => reject(error))
+      active.on('close', () => reject(new Error('connection closed')))
     })
 
     return formatRelayOutput(url, startMs)
@@ -121,7 +170,7 @@ const testMqttRelay = async (url: string): Promise<string> => {
       clearTimeout(timeout)
     }
 
-    client.end()
+    socket?.close()
   }
 }
 

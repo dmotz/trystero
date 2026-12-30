@@ -50,7 +50,7 @@ type surface (see [Signaling & Relays](./signaling.md)):
 | `@trystero-p2p/torrent`                        | Same as `trystero`                                                                                                                                                                          |
 | `@trystero-p2p/ws-relay`                       | Same as `trystero` minus `defaultRelayUrls`                                                                                                                                                 |
 | `@trystero-p2p/ws-relay/server`                | `createWsRelayServer`, + server types _(Node >= 22; requires `ws` peer dependency)_                                                                                                         |
-| `@trystero-p2p/mqtt`                           | `joinRoom`, `roles`, `scale`, identity helpers, `getRelaySockets`, `defaultRelayUrls`, + types                                                                                              |
+| `@trystero-p2p/mqtt`                           | Same as `trystero`                                                                                                                                                                          |
 | `@trystero-p2p/supabase`                       | `joinRoom`, `roles`, `scale`, identity helpers, + types                                                                                                                                     |
 | `@trystero-p2p/firebase`                       | `joinRoom`, `roles`, `scale`, identity helpers, + types                                                                                                                                     |
 | `@trystero-p2p/core`                           | `createTopicStrategy`, `createStrategy`, `roles`, `scale`, identity helpers, `setRelayConnectivity`, relay/encoding utilities, + types                                                      |
@@ -97,7 +97,7 @@ function joinRoom<
 | Property             | Strategies                                                       | Type          | Description                                                                                          |
 | -------------------- | ---------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------- |
 | `urls`               | `nostr`, `mqtt`, `torrent` _(optional)_; `ws-relay` _(required)_ | `string[]`    | Custom relay/broker/tracker WebSocket URLs (`wss://`, or `ws://` for local `ws-relay`).              |
-| `redundancy`         | `nostr` (`5`), `mqtt` (`4`), `torrent` (`3`)                     | `number`      | Number of built-in default relays to connect to in parallel (ignored if custom `urls` are supplied). |
+| `redundancy`         | `nostr` (`5`), `mqtt` (`2`), `torrent` (`3`)                     | `number`      | Number of built-in default relays to connect to in parallel (ignored if custom `urls` are supplied). |
 | `warnOnRelayFailure` | All strategies                                                   | `boolean`     | Log console warnings when individual relays fail (`true` by default).                                |
 | `supabaseKey`        | `supabase` _(required)_                                          | `string`      | Your Supabase project's `anon` `public` API key.                                                     |
 | `firebaseApp`        | `firebase` _(optional)_                                          | `FirebaseApp` | Pre-initialized Firebase app instance (use when Firebase is already initialized in your app).        |
@@ -564,11 +564,11 @@ function setRelayConnectivity(
 ): 'online' | 'offline' | 'auto'
 ```
 
-_(Exported by `trystero` / `nostr`, `torrent`, `ws-relay`, and `core`)_ Reads
-(when called with no arguments) or sets process-wide relay socket connectivity:
-`'offline'` closes sockets and holds reconnection, `'online'` reconnects
-immediately under manual control, and `'auto'` (default) follows browser
-`online`/`offline` events.
+_(Exported by `trystero` / `nostr`, `mqtt`, `torrent`, `ws-relay`, and `core`)_
+Reads (when called with no arguments) or sets process-wide relay socket
+connectivity: `'offline'` closes sockets and holds reconnection, `'online'`
+reconnects immediately under manual control, and `'auto'` (default) follows
+browser `online`/`offline` events.
 
 ### `defaultRelayUrls`
 
@@ -636,6 +636,7 @@ type TopicStrategyAdapter<
   TConfig extends BaseRoomConfig = JoinRoomConfig
 > = {
   defaultConfig?: Partial<TConfig>
+  announceWarmupIntervalsMs?: readonly number[] // default: [233, 533, 1333] (+ 5333)
   steadyAnnounceIntervalMs?: number // default: 60000
   reannounceOnDisconnect?: boolean // default: true
   init: (config: TConfig) => MaybePromise<TRelay> | Array<MaybePromise<TRelay>>

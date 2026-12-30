@@ -2178,7 +2178,7 @@ void test('RoomLifecycleState & RelayAnnounceState: stopAnnouncing is terminal, 
   void genKey
 })
 
-void test('Mqtt TopicSubscriptionState & InitialConnect (R4): broker failing initial connect self-heals on mqtt.js reconnect', async () => {
+void test('Mqtt TopicSubscriptionState & InitialConnect (R4): broker failing initial connect self-heals on reconnect', async () => {
   let connections = 0
   let sawSubscribe = false
   let sawPublish = false
@@ -2232,14 +2232,16 @@ void test('Mqtt TopicSubscriptionState & InitialConnect (R4): broker failing ini
         const packetType = (pkt[0] ?? 0) & 0xf0
 
         if (packetType === 0x10) {
-          // MQTT 3.1.1 CONNACK
-          socket.send(Buffer.from([0x20, 0x02, 0x00, 0x00]))
+          // MQTT 5.0 CONNACK (reasonCode 0, empty properties)
+          socket.send(Buffer.from([0x20, 0x03, 0x00, 0x00, 0x00]))
         } else if (packetType === 0x80) {
-          // MQTT 3.1.1 SUBSCRIBE -> count topic filters and reply SUBACK
+          // MQTT 5.0 SUBSCRIBE -> skip properties, count topic filters, reply SUBACK
           sawSubscribe = true
           const pktIdHi = pkt[idx] ?? 0
           const pktIdLo = pkt[idx + 1] ?? 1
           let pos = idx + 2
+          const propLen = pkt[pos] ?? 0
+          pos += 1 + propLen
           const grants: number[] = []
           while (pos + 2 <= pkt.length) {
             const topicLen = ((pkt[pos] ?? 0) << 8) | (pkt[pos + 1] ?? 0)
@@ -2247,7 +2249,14 @@ void test('Mqtt TopicSubscriptionState & InitialConnect (R4): broker failing ini
             grants.push(0x00)
           }
           socket.send(
-            Buffer.from([0x90, 2 + grants.length, pktIdHi, pktIdLo, ...grants])
+            Buffer.from([
+              0x90,
+              3 + grants.length,
+              pktIdHi,
+              pktIdLo,
+              0x00,
+              ...grants
+            ])
           )
         } else if (packetType === 0x30) {
           sawPublish = true

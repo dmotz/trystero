@@ -52,7 +52,7 @@ import {
 } from './utils'
 
 const announceIntervalMs = 5_333
-const announceWarmupIntervalsMs = [233, 533, 1_333] as const
+const defaultAnnounceWarmupIntervalsMs = [233, 533, 1_333] as const
 
 type RoomRegistrySlot =
   | {readonly phase: 'occupied'; readonly room: Room}
@@ -119,6 +119,7 @@ const getOrCreateAppMap = <T>(
 
 export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
   defaultConfig,
+  announceWarmupIntervalsMs,
   init,
   subscribe,
   announce
@@ -498,42 +499,44 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
         }
       }
 
-      const {handleMessage, dialPeer} = createSignalHandler({
-        appId,
-        getRoomId: () => effectiveRoomId,
-        config: effectiveConfig,
-        peerStates,
-        getRootTopicPlaintext: () => topicFor(effectiveRoomId),
-        rootTopicP,
-        selfTopicP,
-        toPlain,
-        toCipher,
-        isLeaving: isRoomInactive,
-        onError: emitError,
-        checkoutOffers,
-        claimLeasedOffer,
-        reclaimLeasedOffer,
-        encryptOffer,
-        initPeer,
-        connectPeer,
-        disconnectPeer,
-        announceIntervals,
-        announceIntervalMs,
-        getSelfIdNow: () => resolvedSelfId,
-        selfIdP,
-        onPeerDiscovered: peerId => {
-          if (
+      const {handleMessage, registerSignalPeer, dialPeer} = createSignalHandler(
+        {
+          appId,
+          getRoomId: () => effectiveRoomId,
+          config: effectiveConfig,
+          peerStates,
+          getRootTopicPlaintext: () => topicFor(effectiveRoomId),
+          rootTopicP,
+          selfTopicP,
+          toPlain,
+          toCipher,
+          isLeaving: isRoomInactive,
+          onError: emitError,
+          checkoutOffers,
+          claimLeasedOffer,
+          reclaimLeasedOffer,
+          encryptOffer,
+          initPeer,
+          connectPeer,
+          disconnectPeer,
+          announceIntervals,
+          announceIntervalMs,
+          getSelfIdNow: () => resolvedSelfId,
+          selfIdP,
+          onPeerDiscovered: peerId => {
+            if (
+              bridge.canConnectPeer(peerId) &&
+              bridge.getScaleProvider()?.notePeerDiscovered(peerId)
+            ) {
+              syncOverlayNeighbors()
+            }
+          },
+          shouldConnectPeer: (peerId, direction) =>
             bridge.canConnectPeer(peerId) &&
-            bridge.getScaleProvider()?.notePeerDiscovered(peerId)
-          ) {
-            syncOverlayNeighbors()
-          }
-        },
-        shouldConnectPeer: (peerId, direction) =>
-          bridge.canConnectPeer(peerId) &&
-          (bridge.getScaleProvider()?.shouldConnectPeer(peerId, direction) ??
-            true)
-      })
+            (bridge.getScaleProvider()?.shouldConnectPeer(peerId, direction) ??
+              true)
+        }
+      )
 
       syncOverlayNeighbors = () => {
         const scaleProvider = bridge.getScaleProvider()
@@ -701,7 +704,8 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
                   encryptOffer(peer, sid, offerId)
                 )
               ),
-            strategyContext
+            strategyContext,
+            signalPeer => registerSignalPeer(i, signalPeer)
           )
           // Re-read slot.subscription across the await (stopRelays may have closed it).
           const isClosedAfterAwait = (s: {
@@ -820,11 +824,12 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
             }
 
             const attempt = slot.attempts++
-            const warmupDelay =
-              announceWarmupIntervalsMs[attempt] ??
-              (attempt === 3 && typeof announceResult === 'object'
-                ? announceIntervalMs
-                : undefined)
+            const warmupDelay = announceWarmupIntervalsMs
+              ? announceWarmupIntervalsMs[attempt]
+              : (defaultAnnounceWarmupIntervalsMs[attempt] ??
+                (attempt === 3 && typeof announceResult === 'object'
+                  ? announceIntervalMs
+                  : undefined))
             const delayMs =
               typeof warmupDelay === 'number'
                 ? Math.min(slot.intervalMs, warmupDelay)

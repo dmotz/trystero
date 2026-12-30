@@ -39,6 +39,7 @@ const makeTopicContext = <
 
 export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
   defaultConfig,
+  announceWarmupIntervalsMs,
   steadyAnnounceIntervalMs = defaultSteadyAnnounceIntervalMs,
   reannounceOnDisconnect = true,
   init,
@@ -47,6 +48,9 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
 }: TopicStrategyAdapter<TRelay, TConfig>): JoinRoom<TConfig> =>
   createStrategy<TRelay, TConfig>({
     ...(defaultConfig === undefined ? {} : {defaultConfig}),
+    ...(announceWarmupIntervalsMs === undefined
+      ? {}
+      : {announceWarmupIntervalsMs}),
     init,
 
     subscribe: async (
@@ -55,7 +59,8 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
       selfTopic,
       onMessage,
       _getOffers,
-      context
+      context,
+      registerSignalPeer
     ) => {
       let closed = false
 
@@ -103,6 +108,9 @@ export default <TRelay, TConfig extends BaseRoomConfig = JoinRoomConfig>({
         selfCleanup()
         throw err
       }
+
+      // Register eagerly so dialPeer works on relays that suppress self-echoes.
+      registerSignalPeer?.(signalPeer)
 
       return () => {
         if (closed) {
