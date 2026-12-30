@@ -10,9 +10,7 @@ const installPeerConnectionTracker = async (page: Page): Promise<void> => {
     }
     const tracked = new Set<RTCPeerConnection>()
     window['__trackedPeerConnections'] = tracked
-    window.RTCPeerConnection = class TrackedPeerConnection extends (
-      BasePeerConnection
-    ) {
+    window.RTCPeerConnection = class TrackedPeerConnection extends BasePeerConnection {
       constructor(...args: ConstructorParameters<typeof RTCPeerConnection>) {
         super(...args)
         tracked.add(this)
