@@ -271,6 +271,8 @@ const runRelayReuseTests = (
     `Trystero: ${strategy} wakes capped-backoff shared sockets on new joinRoom and reports relay-failed while unreachable`,
     {timeout: 10_000},
     async t => {
+      const realSetTimeout = globalThis.setTimeout
+      const realDateNow = Date.now
       t.mock.timers.enable({apis: ['setTimeout', 'Date']})
       const realWebSocket = globalThis.WebSocket
       const realRandom = Math.random
@@ -319,6 +321,69 @@ const runRelayReuseTests = (
         }
       }
 
+      // WebCrypto calls (topic hashing, identity setup, Nostr event signing)
+      // finish on the libuv threadpool outside the mocked clock, while flush
+      // batching still schedules setTimeout(..., 0) on it. Wait on wall time
+      // and fire only due 0 ms fake timers so backoff timers stay untouched.
+      const waitForRealAsync = async (
+        check: () => boolean,
+        timeoutMs = 5_000
+      ): Promise<void> => {
+        const deadline = realDateNow() + timeoutMs
+        while (!check() && realDateNow() < deadline) {
+          t.mock.timers.tick(0)
+          await new Promise<void>(res => realSetTimeout(res, 2))
+        }
+      }
+
+      const getTraffic = (socket: ToggleSocket) => {
+        const parsedFrames = socket.sent.map(raw => JSON.parse(raw) as unknown)
+        if (strategy === 'nostr') {
+          const reqs = parsedFrames.filter(
+            (f): f is ['REQ', string, {'#x': string[]}] =>
+              Array.isArray(f) && f[0] === 'REQ'
+          )
+          const events = parsedFrames.filter(
+            (f): f is ['EVENT', {tags: string[][]}] =>
+              Array.isArray(f) && f[0] === 'EVENT'
+          )
+          return {
+            subscribed: reqs.at(-1)?.[2]['#x'].length,
+            announced: new Set(
+              events.map(e => e[1].tags.find(tag => tag[0] === 'x')?.[1] ?? '')
+            ).size
+          }
+        }
+        if (strategy === 'torrent') {
+          return {
+            subscribed: undefined,
+            announced: new Set(
+              parsedFrames.map(f => (f as {info_hash?: string}).info_hash ?? '')
+            ).size
+          }
+        }
+        return {
+          subscribed: new Set(
+            parsedFrames
+              .filter(f => (f as {type?: string}).type === 'subscribe')
+              .map(f => (f as {topic: string}).topic)
+          ).size,
+          announced: new Set(
+            parsedFrames
+              .filter(f => (f as {type?: string}).type === 'publish')
+              .map(f => (f as {topic: string}).topic)
+          ).size
+        }
+      }
+
+      const hasRoomTraffic = (socket: ToggleSocket, rooms: number): boolean => {
+        const {subscribed, announced} = getTraffic(socket)
+        return (
+          announced === rooms &&
+          (strategy === 'torrent' || subscribed === rooms * 2)
+        )
+      }
+
       globalThis.WebSocket = ToggleSocket as unknown as typeof WebSocket
       Math.random = () => 0.99
 
@@ -339,6 +404,7 @@ const runRelayReuseTests = (
         await advance(100, 10)
         assert.equal(created.length, 1)
         assert.equal(created[0]!.readyState, 1)
+        await waitForRealAsync(() => hasRoomTraffic(created[0]!, 1))
 
         // Simulate >2.5 minutes of background network cutoff (navigator.onLine stays true):
         // backoff reaches maxRetryMs (60s) and sits on a ~59.4s retry timer without retiring.
@@ -362,6 +428,9 @@ const runRelayReuseTests = (
         roomB = joinRoom(config, 'room-b')
         roomB.onError(err => roomBErrors.push(err))
         await advance(100, 10)
+        await waitForRealAsync(() =>
+          roomBErrors.some(err => err.code === 'relay-failed')
+        )
 
         assert.equal(
           created.length,
@@ -388,58 +457,33 @@ const runRelayReuseTests = (
         )
         const activeSocket = created.at(-1)!
         assert.equal(activeSocket.readyState, 1)
-        const parsedFrames = activeSocket.sent.map(
-          raw => JSON.parse(raw) as unknown
-        )
+        await waitForRealAsync(() => hasRoomTraffic(activeSocket, 3))
+        const {subscribed, announced} = getTraffic(activeSocket)
         if (strategy === 'nostr') {
-          const reqs = parsedFrames.filter(
-            (f): f is ['REQ', string, {'#x': string[]}] =>
-              Array.isArray(f) && f[0] === 'REQ'
-          )
-          const events = parsedFrames.filter(
-            (f): f is ['EVENT', {tags: string[][]}] =>
-              Array.isArray(f) && f[0] === 'EVENT'
-          )
           assert.equal(
-            reqs.at(-1)?.[2]['#x'].length,
+            subscribed,
             6,
             'nostr: all 3 rooms (6 topics) must be subscribed on the recovered socket'
           )
-          const announcedTopics = new Set(
-            events.map(e => e[1].tags.find(tag => tag[0] === 'x')?.[1] ?? '')
-          )
           assert.equal(
-            announcedTopics.size,
+            announced,
             3,
             'nostr: all 3 rooms must announce on the recovered socket'
           )
         } else if (strategy === 'torrent') {
-          const infoHashes = new Set(
-            parsedFrames.map(f => (f as {info_hash?: string}).info_hash ?? '')
-          )
           assert.equal(
-            infoHashes.size,
+            announced,
             3,
             'torrent: all 3 rooms must announce their info_hash on the recovered socket'
           )
         } else {
-          const subscribedTopics = new Set(
-            parsedFrames
-              .filter(f => (f as {type?: string}).type === 'subscribe')
-              .map(f => (f as {topic: string}).topic)
-          )
-          const publishedTopics = new Set(
-            parsedFrames
-              .filter(f => (f as {type?: string}).type === 'publish')
-              .map(f => (f as {topic: string}).topic)
-          )
           assert.equal(
-            subscribedTopics.size,
+            subscribed,
             6,
             'ws-relay: all 3 rooms (6 topics) must subscribe on the recovered socket'
           )
           assert.equal(
-            publishedTopics.size,
+            announced,
             3,
             'ws-relay: all 3 rooms must publish announcements on the recovered socket'
           )
