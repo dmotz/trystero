@@ -1,6 +1,30 @@
-import {expect, test} from '@playwright/test'
+import {expect, test, type Page} from '@playwright/test'
 import {strategyConfigs} from '../strategy-configs'
 import {installLoopbackMdnsPeerConnection} from './mdns-loopback'
+
+const installPeerConnectionTracker = async (page: Page): Promise<void> => {
+  await page.addInitScript(() => {
+    const BasePeerConnection = window.RTCPeerConnection
+    if (!BasePeerConnection) {
+      return
+    }
+    const tracked = new Set<RTCPeerConnection>()
+    window['__trackedPeerConnections'] = tracked
+    window.RTCPeerConnection = class TrackedPeerConnection extends (
+      BasePeerConnection
+    ) {
+      constructor(...args: ConstructorParameters<typeof RTCPeerConnection>) {
+        super(...args)
+        tracked.add(this)
+      }
+
+      override close(): void {
+        tracked.delete(this)
+        super.close()
+      }
+    }
+  })
+}
 
 test('Trystero: ws-relay: targeted media connects multi-hop peers privately', async ({
   browser,
@@ -14,8 +38,10 @@ test('Trystero: ws-relay: targeted media connects multi-hop peers privately', as
     identity: 'none',
     rtcConfig: {iceServers: []}
   }
+  // 9 peers with maxDirectPeers=4 leaves settled multi-hop pairs reliably while
+  // keeping every unconnected pair below the 2 * maxDirectPeers inbound cap.
   const contexts = await Promise.all(
-    Array.from({length: 8}, () =>
+    Array.from({length: 9}, () =>
       browser.newContext({
         ignoreHTTPSErrors: true,
         ...(browserName === 'webkit'
@@ -29,6 +55,7 @@ test('Trystero: ws-relay: targeted media connects multi-hop peers privately', as
     if (browserName === 'firefox' || browserName === 'webkit') {
       await Promise.all(pages.map(installLoopbackMdnsPeerConnection))
     }
+    await Promise.all(pages.map(installPeerConnectionTracker))
     const ids: string[] = []
     for (const page of pages) {
       await page.goto(
@@ -107,37 +134,109 @@ test('Trystero: ws-relay: targeted media connects multi-hop peers privately', as
           .toBeGreaterThan(0)
       }
     }
+    // Wait until every peer sees the full room and all in-flight bootstrap/ring
+    // RTCPeerConnections have either settled into direct links or closed, so a
+    // slower handshake cannot upgrade our chosen multi-hop pair mid-test.
+    const settleMs = 500
+    let lastDirectKey = ''
+    let stableSince = 0
+    let snapshots: Array<{
+      peerCount: number
+      pending: number
+      direct: string[]
+      indirect: string[]
+    }> = []
+
     await expect
       .poll(
-        async () =>
-          Promise.all(
+        async () => {
+          snapshots = await Promise.all(
             pages.map(page =>
-              page.evaluate(
-                roomId => Object.keys(window[roomId].getPeers()).length,
-                roomId
-              )
+              page.evaluate(rId => {
+                const peerEntries = Object.entries(
+                  window[rId].getPeers() as Record<
+                    string,
+                    {direct: boolean; connection: RTCPeerConnection | null}
+                  >
+                )
+                const directConnections = new Set<RTCPeerConnection>()
+                const direct: string[] = []
+                const indirect: string[] = []
+                for (const [id, peer] of peerEntries) {
+                  if (peer.direct) {
+                    direct.push(id)
+                    if (peer.connection) {
+                      directConnections.add(peer.connection)
+                    }
+                  } else {
+                    indirect.push(id)
+                  }
+                }
+                const tracked = window[
+                  '__trackedPeerConnections'
+                ] as Set<RTCPeerConnection>
+                let pending = 0
+                for (const pc of tracked) {
+                  if (
+                    pc.connectionState !== 'closed' &&
+                    pc.signalingState !== 'closed' &&
+                    !directConnections.has(pc)
+                  ) {
+                    pending++
+                  }
+                }
+                direct.sort()
+                indirect.sort()
+                return {
+                  peerCount: peerEntries.length,
+                  pending,
+                  direct,
+                  indirect
+                }
+              }, roomId)
             )
-          ),
-        {timeout: 20_000}
+          )
+          const allReady = snapshots.every(
+            snap => snap.peerCount === ids.length - 1 && snap.pending === 0
+          )
+          if (!allReady) {
+            lastDirectKey = ''
+            stableSince = 0
+            return {
+              peerCounts: snapshots.map(snap => snap.peerCount),
+              pendingCounts: snapshots.map(snap => snap.pending)
+            }
+          }
+          const directKey = snapshots
+            .map(snap => snap.direct.join(','))
+            .join('|')
+          if (directKey !== lastDirectKey) {
+            lastDirectKey = directKey
+            stableSince = Date.now()
+            return 'settling'
+          }
+          return Date.now() - stableSince >= settleMs ? 'settled' : 'settling'
+        },
+        {timeout: 20_000, intervals: [100]}
       )
-      .toEqual(ids.map(() => ids.length - 1))
+      .toBe('settled')
 
     const lastJoinedId = ids.at(-1)!
-    const peerMaps = await Promise.all(
-      pages.map(page =>
-        page.evaluate(
-          ([rId, newestId]: [string, string]) =>
-            Object.entries(window[rId].getPeers())
-              .filter(([, peer]) => !(peer as {direct: boolean}).direct)
-              .map(([id]) => id)
-              .sort((a, b) => Number(a === newestId) - Number(b === newestId)),
-          [roomId, lastJoinedId] satisfies [string, string]
-        )
+    const indirectPairs = snapshots
+      .flatMap((snap, index) =>
+        snap.indirect.map(targetId => ({sourceIndex: index, targetId}))
       )
-    )
-    const sourceIndex = peerMaps.findIndex(peers => peers.length > 0)
-    expect(sourceIndex).toBeGreaterThanOrEqual(0)
-    const targetId = peerMaps[sourceIndex]![0]!
+      .sort(
+        (a, b) =>
+          Number(
+            ids[a.sourceIndex] === lastJoinedId || a.targetId === lastJoinedId
+          ) -
+          Number(
+            ids[b.sourceIndex] === lastJoinedId || b.targetId === lastJoinedId
+          )
+      )
+    expect(indirectPairs.length).toBeGreaterThan(0)
+    const {sourceIndex, targetId} = indirectPairs[0]!
     const targetIndex = ids.indexOf(targetId)
 
     const initialTargetInfo = await pages[sourceIndex]!.evaluate(
