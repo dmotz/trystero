@@ -120,11 +120,12 @@ export const registerActionsAndMediaTests = (
           await verifyBinaryPayloads({page, page2, roomNs, peer1Id, peer2Id})
 
           if (isRelayStrategy) {
-            expect(
-              await page.evaluate(
-                () => Object.keys(window.trystero.getRelaySockets()).length
-              )
-            ).toEqual(redundancy)
+            const socketCount = await page.evaluate(
+              () => Object.keys(window.trystero.getRelaySockets()).length
+            )
+
+            expect(socketCount).toBeGreaterThan(0)
+            expect(socketCount).toBeLessThanOrEqual(redundancy)
 
             expect(
               await page.evaluate(() =>

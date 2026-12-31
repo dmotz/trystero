@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  discussions: write
   id-token: write
 
 concurrency:
@@ -57,6 +58,13 @@ jobs:
             echo "npm_tag=latest" >> "${GITHUB_OUTPUT}"
             echo "prerelease=false" >> "${GITHUB_OUTPUT}"
           fi
+
+      - name: Extract release notes
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run:
+          node scripts/get-release-notes.ts "${RELEASE_TAG}" >
+          "${RUNNER_TEMP}/release-notes.md"
 
       - name: Build packages
         run: pnpm build
@@ -108,5 +116,6 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          discussion_category_name: Announcements
           prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
