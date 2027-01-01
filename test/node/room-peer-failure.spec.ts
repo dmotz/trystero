@@ -52,6 +52,42 @@ const connectRealPair = (label: string) => {
   return {room, remoteRoom, localPeer, remotePeer, epLocal, epRemote}
 }
 
+for (const {name, leave, sctp} of [
+  {name: 'logs and reports active SCTP failures', leave: false, sctp: true},
+  {name: 'silences SCTP failures during leave', leave: true, sctp: true},
+  {name: 'logs other peer errors during leave', leave: true, sctp: false}
+]) {
+  void test(`room ${name}`, async t => {
+    const logged: unknown[] = []
+    t.mock.method(console, 'error', (_label: string, err: unknown) => {
+      logged.push(err)
+    })
+    const {room, remoteRoom, localPeer, epRemote} = connectRealPair('sctp')
+    t.after(() => Promise.all([room.leave(), remoteRoom.leave()]))
+    await waitFor(() => epRemote.peerId in room.getPeers())
+    const reported: unknown[] = []
+    room.onError(err => {
+      if (err.code === 'peer-error') {
+        reported.push(err.cause)
+      }
+    })
+
+    const err = sctp
+      ? Object.assign(new Error('The SCTP association was closed'), {
+          errorDetail: 'sctp-failure',
+          sctpCauseCode: null
+        })
+      : new Error('other peer error')
+    const leaving = leave ? room.leave() : undefined
+    localPeer.handlers.error!(err)
+    assert.equal(localPeer.isDead, true)
+    assert.equal(epRemote.peerId in room.getPeers(), false)
+    await leaving
+    assert.deepEqual(logged, leave && sctp ? [] : [err])
+    assert.deepEqual(reported, leave ? [] : [err])
+  })
+}
+
 for (const fault of ['wire', 'stream']) {
   void test(`a ${fault} fault removes and destroys the room peer`, async t => {
     t.mock.method(console, 'warn', () => {})

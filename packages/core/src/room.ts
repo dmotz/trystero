@@ -1798,7 +1798,14 @@ export const createRoomWithBridge = <
       },
       close: () => exitPeer(id, peer, peerDisconnectedErr),
       error: (err: Error) => {
-        logErr('peer', err)
+        // The remote peer can close SCTP while our leave message is flushing.
+        const closingSctp =
+          isLeavingOrLeft() &&
+          'errorDetail' in err &&
+          err.errorDetail === 'sctp-failure'
+        if (!closingSctp) {
+          logErr('peer', err)
+        }
         if (getDirectPeer(id, true) === peer) {
           reportPeerError(id, err)
         }
