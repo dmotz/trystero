@@ -13,7 +13,7 @@ import {createWsRelayServer} from '@trystero-p2p/ws-relay/server'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const host = '127.0.0.1'
 const quota = Number(process.env.TRYSTERO_TURN_QUOTA ?? 4)
-const maxJoinMs = 12_000
+const maxJoinMs = 25_000
 
 if (!Number.isInteger(quota) || quota < 1) {
   throw new Error('TRYSTERO_TURN_QUOTA must be a positive integer')
@@ -214,7 +214,7 @@ const stop = child =>
     child.kill('SIGTERM')
   })
 
-const main = async strategy => {
+const main = async (strategy, delayed = false) => {
   const bundle = readFileSync(join(root, `test/dist/trystero-${strategy}.js`))
   const turnPort = await freeUdpPort()
   const username = `trystero-${randomUUID()}`
@@ -231,7 +231,7 @@ const main = async strategy => {
       String(turnPort),
       '--allow-loopback-peers',
       '--no-tls',
-      '--no-tcp',
+      ...(delayed ? [] : ['--no-tcp']),
       '-a',
       '-r',
       'trystero.local',
@@ -286,14 +286,48 @@ const main = async strategy => {
     const params = {
       appId,
       relayUrl: `ws://${host}:${relay.address().port}`,
-      turnUrl: `turn:${host}:${turnPort}`,
+      turnUrl: `turn:${host}:${turnPort}${delayed ? '?transport=tcp' : ''}`,
+      delayed,
       username,
       password
     }
     const joinRoom = async page =>
       page.evaluate(async config => {
+        const state = (window.__turnTest = {
+          created: [],
+          joined: false,
+          requests: 0,
+          droppedRetryCandidates: 0
+        })
+        if (config.delayed) {
+          // Simulate the relay retry whose offer-side trickled candidate
+          // did not arrive. The full offer and answer still reach each peer.
+          const NativeSocket = globalThis.WebSocket
+          globalThis.WebSocket = class extends NativeSocket {
+            send(data) {
+              if (typeof data === 'string') {
+                const frame = JSON.parse(data)
+                const msg =
+                  typeof frame.payload === 'string'
+                    ? JSON.parse(frame.payload)
+                    : frame.payload
+                if (msg?.offerId?.startsWith('turn!') && msg.candidate) {
+                  state.droppedRetryCandidates++
+                  return
+                }
+              }
+              super.send(data)
+            }
+          }
+        }
         const {joinRoom} = await import('/trystero.mjs')
-        const state = (window.__turnTest = {created: [], joined: false})
+        const iceServers = [
+          {
+            urls: config.turnUrl,
+            username: config.username,
+            credential: config.password
+          }
+        ]
         class CountingPeerConnection extends RTCPeerConnection {
           constructor(rtcConfig) {
             super(rtcConfig)
@@ -305,15 +339,18 @@ const main = async strategy => {
             appId: config.appId,
             relayConfig: {urls: [config.relayUrl]},
             rtcConfig: {
-              iceServers: [
-                {
-                  urls: config.turnUrl,
-                  username: config.username,
-                  credential: config.password
-                }
-              ],
+              iceServers: config.delayed ? [] : iceServers,
               iceTransportPolicy: 'relay'
             },
+            ...(config.delayed
+              ? {
+                  loadTurnServers: async () => {
+                    state.requests++
+                    await new Promise(resolve => setTimeout(resolve, 250))
+                    return iceServers
+                  }
+                }
+              : {}),
             rtcPolyfill: CountingPeerConnection
           },
           'room'
@@ -340,6 +377,8 @@ const main = async strategy => {
       const counts = await Promise.all(
         pages.map(page =>
           page.evaluate(async () => ({
+            requests: window.__turnTest.requests,
+            droppedRetryCandidates: window.__turnTest.droppedRetryCandidates,
             created: window.__turnTest.created.length,
             relayCandidates: (
               await Promise.all(
@@ -368,10 +407,15 @@ const main = async strategy => {
         const peers = Object.values(window.__turnTest.room.getPeers())
         const stats = await peers[0].connection.getStats()
         return {
+          requests: window.__turnTest.requests,
           created: window.__turnTest.created.length,
           relayCandidate: [...stats.values()].some(
             stat =>
               stat.type === 'local-candidate' && stat.candidateType === 'relay'
+          ),
+          remoteRelay: [...stats.values()].some(
+            stat =>
+              stat.type === 'remote-candidate' && stat.candidateType === 'relay'
           )
         }
       })
@@ -380,8 +424,15 @@ const main = async strategy => {
         true,
         'connected peer lacks a relay candidate'
       )
+      assert.equal(result.requests, delayed ? 1 : 0)
+      if (delayed)
+        assert.equal(
+          result.remoteRelay,
+          true,
+          'retry lacks a remote relay candidate'
+        )
       console.log(
-        `${strategy} peer joined via TURN; ${result.created} RTCPeerConnections created`
+        `${strategy} peer joined via ${delayed ? 'delayed TCP TURN' : 'TURN'}; ${result.created} RTCPeerConnections created`
       )
     }
     console.log(
@@ -405,3 +456,5 @@ const main = async strategy => {
 for (const strategy of ['ws-relay', 'torrent']) {
   await main(strategy)
 }
+
+await main('ws-relay', true)
